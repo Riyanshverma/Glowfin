@@ -14,9 +14,10 @@ about::
     alwaysApply: false
     ---
 
-A glob that matches no file in the repository is stale: the rule never applies. The front matter
-is read line by line and not as YAML, because Cursor writes ``globs: *.ts``, which is not valid
-YAML (``*`` starts an alias).
+Copilot's ``.github/instructions/**/*.instructions.md`` files do the same with ``applyTo``. A glob
+that matches no file in the repository is stale: it never makes the rule apply. The front matter is
+read line by line and not as YAML, because Cursor writes ``globs: *.ts``, which is not valid YAML
+(``*`` starts an alias).
 """
 
 from __future__ import annotations
@@ -24,21 +25,21 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-from glowfin.drift.docset import DocRole, Tree, glob_matches
+from glowfin.drift.docset import DocRole, Tree, glob_matches, is_copilot_instructions
 from glowfin.drift.findings import DriftFinding
 
 _MAX_FRONT_MATTER = 200  # lines; front matter is a few
-_KEY_RE = re.compile(r"^globs\s*:\s*(?P<value>.*)$")
-_ITEM_RE = re.compile(r"^\s+-\s*(?P<value>.*)$")
-_COMMENT_RE = re.compile(r"\s+#.*$")
+_ITEM_RE = re.compile(r"^\s*-\s*(?P<value>.*)$")  # YAML needs no indent before the dash
+_COMMENT_RE = re.compile(r"(?:^|\s+)#.*$")
 _EMPTY = frozenset({"", "null", "~"})
 
 
-def front_matter_globs(text: str) -> list[tuple[int, str]]:
+def front_matter_globs(text: str, key: str = "globs") -> list[tuple[int, str]]:
     """The globs in a rule file's front matter, each with its 1-based line.
 
     Reads ``globs: a, b``, ``globs: ["a", "b"]`` and a block list (``globs:`` followed by
-    ``- a`` lines). A comma inside braces (``*.{ts,tsx}``) does not separate two globs."""
+    ``- a`` lines), where ``globs`` is ``key``. A comma inside braces (``*.{ts,tsx}``) does not
+    separate two globs."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return []
@@ -49,13 +50,14 @@ def front_matter_globs(text: str) -> list[tuple[int, str]]:
     if end is None:
         return []
     found: list[tuple[int, str]] = []
+    key_re = re.compile(rf"^{key}\s*:\s*(?P<value>.*)$")
     i = 1
     while i < end:
-        key = _KEY_RE.match(lines[i])
+        match = key_re.match(lines[i])
         i += 1
-        if not key:
+        if not match:
             continue
-        value = _COMMENT_RE.sub("", key.group("value")).strip()
+        value = _COMMENT_RE.sub("", match.group("value")).strip()
         if value:
             found += [(i, glob) for glob in _split(value)]
             continue
@@ -69,6 +71,8 @@ def front_matter_globs(text: str) -> list[tuple[int, str]]:
 
 def _split(value: str) -> list[str]:
     """``a, b`` or ``["a", "b"]`` as globs; commas inside braces stay."""
+    if value.startswith((">", "|")) or (value.startswith("[") and "]" not in value):
+        return []  # goes on over later lines: better unchecked than read as a glob
     if value.startswith("[") and value.endswith("]"):
         value = value[1:-1]
     parts: list[str] = []
@@ -106,7 +110,9 @@ def glob_matches_any(glob: str, tree: Tree, base: str = "") -> bool:
     ``packages/web/.cursor/rules/x.mdc``). Cursor's own pages disagree on whether such a rule's
     globs are relative to that folder or to the repository root, so a glob that matches either
     way is not stale."""
-    patterns = expand_braces(glob)
+    # Each `**/` may be empty on its own (`**/tests/**/*.py` matches `pkg/tests/a.py`), and a
+    # leading `/` means the repository root. Only the first 8, since each doubles the patterns.
+    patterns = expand_braces(glob.removeprefix("/").replace("**/", "{**/,}", 8))
     for path in tree.files:
         candidates = [path]
         if base and path.startswith(base):
@@ -116,10 +122,21 @@ def glob_matches_any(glob: str, tree: Tree, base: str = "") -> bool:
     return False
 
 
+def _glob_key(path: str) -> str:
+    """The front matter key that holds a rule file's globs, ``""`` for other files."""
+    if path.endswith(".mdc"):
+        return "globs"
+    return "applyTo" if is_copilot_instructions(path) else ""
+
+
 def _rule_base(path: str) -> str:
-    """The folder that holds the ``.cursor`` folder of a rule file: ``""`` at the root."""
-    head, found, _ = path.partition(".cursor/rules/")
-    return head if found else ""
+    """The folder that holds the ``.cursor`` or ``.github`` folder of a rule file: ``""`` at the
+    root."""
+    for rules in (".cursor/rules/", ".github/instructions/"):
+        head, found, _ = path.partition(rules)
+        if found:
+            return head
+    return ""
 
 
 def agent_glob_findings(
@@ -133,21 +150,22 @@ def agent_glob_findings(
         return []
     findings: list[DriftFinding] = []
     for path, text in docs:
-        if roles.get(path) != DocRole.AGENT or not path.endswith(".mdc"):
+        key = _glob_key(path)
+        if roles.get(path) != DocRole.AGENT or not key:
             continue
         base = _rule_base(path)
-        for line, glob in front_matter_globs(text):
+        for line, glob in front_matter_globs(text, key):
             if glob.startswith("!") or glob_matches_any(glob, tree, base):
                 continue
             findings.append(
                 DriftFinding(
-                    claim=f"globs: {glob}",
+                    claim=f"{key}: {glob}",
                     doc_file=path,
                     doc_line=line,
                     status="stale",
                     score=1.0,
-                    reason=f"The glob `{glob}` matches no file in the repository, so the rule "
-                    "never applies.",
+                    reason=f"The glob `{glob}` matches no file in the repository, so it never "
+                    "makes the rule apply.",
                     kind="reference",
                     subject=glob,
                     confidence="medium",

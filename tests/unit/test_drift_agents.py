@@ -12,6 +12,7 @@ from glowfin.config import Config
 from glowfin.drift.agents import expand_braces, front_matter_globs, glob_matches_any
 from glowfin.drift.docset import Tree
 from glowfin.drift.findings import DriftFinding
+from glowfin.drift.reporter import DriftReporter
 from glowfin.drift.runner import DriftRun, OfflineState, detect_drift
 from glowfin.storage.metadata import RepoRecord
 
@@ -50,7 +51,7 @@ def _write(root: Path, rel: str, text: str) -> None:
     path.write_text(text)
 
 
-def _project(root: Path, agent_files: list[str]) -> None:
+def _project(root: Path, agent_files: list[str], text: str = INSTRUCTIONS) -> None:
     """A project whose agent files name a function, a Make target and a file that a later commit
     removes or moves."""
     _write(root, "Makefile", ".PHONY: test lint\ntest:\n\tpytest\nlint:\n\truff check .\n")
@@ -62,7 +63,7 @@ def _project(root: Path, agent_files: list[str]) -> None:
     _write(root, "src/app/other.py", "VALUE = 1\n")
     _write(root, "README.md", "# App\n\nSee the code.\n")
     for rel in agent_files:
-        _write(root, rel, INSTRUCTIONS)
+        _write(root, rel, text)
     _git(root, "init", "-q", ".")
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "one")
@@ -161,6 +162,44 @@ globs: not/in/the/front/matter
     assert front_matter_globs("---\nglobs: *.py\n") == []  # never closed
 
 
+@pytest.mark.parametrize(
+    ("front", "lines"),
+    [
+        ('applyTo: "a/*.ts,b/*.tsx"', (2, 2)),
+        ("applyTo: 'a/*.ts,b/*.tsx'", (2, 2)),
+        ("applyTo: a/*.ts, b/*.tsx", (2, 2)),
+        ('applyTo: ["a/*.ts", "b/*.tsx"]', (2, 2)),
+        ('applyTo:\n  - "a/*.ts"\n  - "b/*.tsx"', (3, 4)),
+        ('applyTo:\n- "a/*.ts"\n- "b/*.tsx"', (3, 4)),  # valid YAML without an indent
+        ('applyTo: # TypeScript\n- "a/*.ts"\n- "b/*.tsx"', (3, 4)),
+    ],
+)
+def test_apply_to_is_read_as_a_string_or_a_list(front: str, lines: tuple[int, int]) -> None:
+    text = f"---\n{front}\nexcludeAgent: code-review\n---\n"
+    assert front_matter_globs(text, "applyTo") == [(lines[0], "a/*.ts"), (lines[1], "b/*.tsx")]
+
+
+@pytest.mark.parametrize(
+    "front",
+    [
+        "applyTo: >\n  a/*.ts",
+        "applyTo: >-\n  a/*.ts",
+        "applyTo: |\n  a/*.ts",
+        'applyTo: [\n  "a/*.ts",\n]',
+        'applyTo: ["a/*.ts",\n  "b/*.tsx"]',
+        "applyTo: # nothing yet",
+    ],
+)
+def test_a_value_on_later_lines_is_skipped_rather_than_guessed(front: str) -> None:
+    assert front_matter_globs(f"---\n{front}\n---\n", "applyTo") == []
+
+
+def test_only_the_asked_for_key_is_read() -> None:
+    text = "---\nglobs: a/*\napplyTo: b/*\n---\n"
+    assert front_matter_globs(text) == [(2, "a/*")]
+    assert front_matter_globs(text, "applyTo") == [(3, "b/*")]
+
+
 def test_braces_are_expanded() -> None:
     assert expand_braces("src/**/*.{ts,tsx}") == ["src/**/*.ts", "src/**/*.tsx"]
     assert expand_braces("{a,b}/{c,d}") == ["a/c", "a/d", "b/c", "b/d"]
@@ -183,6 +222,47 @@ def test_braces_are_expanded() -> None:
 def test_a_glob_is_stale_when_no_file_matches(glob: str, matches: bool) -> None:
     tree = Tree.of(["src/app/main.py", "README.md", "Makefile"])
     assert glob_matches_any(glob, tree) is matches
+
+
+@pytest.mark.parametrize(
+    ("glob", "path"),
+    [
+        ("*", "foo.py"),
+        ("**", "a/b/foo.py"),
+        ("**/*", "a/b/foo.py"),
+        ("*.py", "foo.py"),
+        ("**/*.py", "foo.py"),
+        ("**/*.py", "a/b/foo.py"),
+        ("src/*.py", "src/foo.py"),
+        ("src/**/*.py", "src/foo.py"),
+        ("src/**/*.py", "src/foo/bar/baz.py"),
+        ("app/models/**/*.rb", "app/models/user.rb"),
+        ("**/subdir/**/*.py", "subdir/foo.py"),
+        ("**/subdir/**/*.py", "subdir/nested/bar.py"),
+        ("**/subdir/**/*.py", "parent/subdir/baz.py"),  # each `**/` may be empty on its own
+        ("**/subdir/**/*.py", "deep/parent/subdir/nested/qux.py"),
+        ("**/tests/**/*.py", "pkg/tests/test_a.py"),
+        ("{src/**/*.ts,lib/**}", "src/a.ts"),
+        ("{**/tests/**/*.py,docs/**}", "pkg/tests/test_a.py"),
+        ("/src/**/*.py", "src/a.py"),  # a leading slash means the repository root
+    ],
+)
+def test_a_double_star_folder_may_be_empty(glob: str, path: str) -> None:
+    assert glob_matches_any(glob, Tree.of([path]))
+
+
+@pytest.mark.parametrize(
+    ("glob", "path"),
+    [
+        ("**/tests/**/*.py", "src/a.py"),
+        ("**/subdir/**/*.py", "foo.py"),
+        ("{src/**/*.ts,lib/**}", "docs/a.ts"),
+        ("/src/**/*.py", "lib/src/a.py"),
+        ("**/" * 40 + "*.zz", "src/a.py"),  # must not try 2^40 patterns
+    ],
+)
+def test_a_double_star_glob_that_matches_nothing_stays_stale(glob: str, path: str) -> None:
+    assert not glob_matches_any(glob, Tree.of([path]))
 
 
 RULE = """\
@@ -243,3 +323,54 @@ def test_a_nested_rule_with_folder_relative_globs_is_left_alone(tmp_path: Path) 
     _git(tmp_path, "commit", "-qm", "one")
     found = _stale(_drift(tmp_path), "packages/web/.cursor/rules/ui.mdc")
     assert set(found) == {"lib/**"}
+
+
+COPILOT_FILE = ".github/instructions/api.instructions.md"
+
+
+@pytest.mark.parametrize(
+    ("front", "line"),
+    [
+        ('applyTo: "src/**/*.py,docs/**/*.md"', 2),
+        ('applyTo:\n- "src/**/*.py"\n- "docs/**/*.md"', 4),
+    ],
+)
+def test_copilot_instructions_are_checked(tmp_path: Path, front: str, line: int) -> None:
+    _project(tmp_path, [COPILOT_FILE], f"---\n{front}\n---\n{INSTRUCTIONS}")
+    run = _drift(tmp_path)
+    found = _stale(run, COPILOT_FILE)
+    assert set(found) == {"make lint", "process_orders()", "src/app/other.py", "docs/**/*.md"}
+    assert all(f.doc_role == "agent" for f in found.values())
+    dead = found["docs/**/*.md"]
+    assert (dead.doc_line, dead.confidence, dead.claim) == (line, "medium", "applyTo: docs/**/*.md")
+    assert "matches no file" in dead.reason
+    report = DriftReporter(run.findings, "repo").to_markdown()
+    section = report[report.index("## Agent instructions") :].split("\n## ")[0]
+    assert COPILOT_FILE in section
+
+
+@pytest.mark.parametrize(
+    ("path", "key"),
+    [
+        (".cursor/rules/style.mdc", "applyTo"),
+        (COPILOT_FILE, "globs"),
+        ("docs/page.md", "applyTo"),
+        ("docs/page.md", "globs"),
+    ],
+)
+def test_a_glob_key_counts_only_in_its_own_kind_of_file(
+    tmp_path: Path, path: str, key: str
+) -> None:
+    other = (path, f"---\n{key}: nothing/here/*.zz\n---\n# Page\n")
+    _rule_project(tmp_path, "src/**/*.py", extra=other)
+    assert [f for f in _drift(tmp_path).findings if f.subject == "nothing/here/*.zz"] == []
+
+
+def test_nested_copilot_instructions_may_name_files_from_their_own_folder(tmp_path: Path) -> None:
+    path = "packages/web/.github/instructions/ui.instructions.md"
+    _write(tmp_path, "packages/web/src/app.tsx", "export const a = 1;\n")
+    _write(tmp_path, path, '---\napplyTo: "src/**/*.tsx, lib/**"\n---\nBe brief.\n')
+    _git(tmp_path, "init", "-q", ".")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "one")
+    assert set(_stale(_drift(tmp_path), path)) == {"lib/**"}
