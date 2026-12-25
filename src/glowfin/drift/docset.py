@@ -124,13 +124,19 @@ def is_copilot_instructions(path: str) -> bool:
     )
 
 
+def is_windsurf_rule(path: str) -> bool:
+    """A Windsurf rule: a ``.md`` file in a ``.windsurf/rules/`` folder, at any depth."""
+    pure = PurePosixPath(path)
+    return pure.suffix.lower() == ".md" and _inside(pure.parts[:-1], ".windsurf", "rules")
+
+
 def is_agent_file(path: str) -> bool:
     """Instructions for AI coding agents: ``AGENTS.md``, ``CLAUDE.md``, ``GEMINI.md``,
     ``.github/copilot-instructions.md``, ``.github/instructions/**/*.instructions.md``,
-    ``.cursor/rules/*.md`` and ``*.mdc``, ``.windsurfrules`` and ``.clinerules`` (a file, or a
-    folder of rule files)."""
+    ``.cursor/rules/*.md`` and ``*.mdc``, ``.windsurf/rules/*.md``, ``.windsurfrules`` and
+    ``.clinerules`` (a file, or a folder of rule files)."""
     pure = PurePosixPath(path)
-    if pure.name in _AGENT_FILE_NAMES or path == _COPILOT_INSTRUCTIONS:
+    if pure.name in _AGENT_FILE_NAMES or path == _COPILOT_INSTRUCTIONS or is_windsurf_rule(path):
         return True
     if is_copilot_instructions(path):
         return True

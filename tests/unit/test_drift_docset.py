@@ -143,6 +143,13 @@ AGENT_FILES = (
     ".github/instructions/changelog.instructions.md",  # named like a changelog or a licence
     ".github/instructions/license.instructions.md",
     ".github/instructions/security.instructions.md",
+    ".windsurf/rules/style.md",
+    ".windsurf/rules/python/naming.md",
+    "packages/web/.windsurf/rules/ui.md",
+    ".windsurf/rules/changelog.md",
+    ".windsurf/rules/license.md",
+    ".windsurf/rules/roadmap.md",
+    ".windsurf/rules/security.md",
 )
 
 
@@ -165,6 +172,8 @@ def test_agent_instruction_files_have_their_own_role(path: str) -> None:
         ".github/workflows/ci.yml",
         ".cursor/mcp.json",
         ".cursor/rules.md",
+        ".windsurf/rules.md",
+        ".windsurf/workflows/deploy.md",
         "src/agents/AGENTS.py",
         ".github/instructions/README.md",
         ".github/ISSUE_TEMPLATE/x.instructions.md",

@@ -5,8 +5,8 @@ closely, so one that names something the code no longer has misleads every agent
 project. Their words are checked like any documentation (:mod:`glowfin.drift.references`,
 :mod:`glowfin.drift.values`). This module adds what only these files have.
 
-A Cursor rule (``.mdc``) starts with front matter whose ``globs`` say which files the rule is
-about::
+A Cursor rule (``.mdc``) or a Windsurf rule (``.windsurf/rules/*.md``) starts with front matter
+whose ``globs`` say which files the rule is about::
 
     ---
     description: Style of the API handlers
@@ -15,7 +15,8 @@ about::
     ---
 
 Copilot's ``.github/instructions/**/*.instructions.md`` files do the same with ``applyTo``. A glob
-that matches no file in the repository is stale. The front matter is read line by line and not as
+that matches no file in the repository is stale. A Windsurf rule applies by its globs only with
+``trigger: glob``, so they are checked only then. The front matter is read line by line and not as
 YAML, because Cursor writes ``globs: *.ts``, which is not valid YAML (``*`` starts an alias).
 """
 
@@ -24,13 +25,32 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-from glowfin.drift.docset import DocRole, Tree, glob_matches, is_copilot_instructions
+from glowfin.drift.docset import (
+    DocRole,
+    Tree,
+    glob_matches,
+    is_copilot_instructions,
+    is_windsurf_rule,
+)
 from glowfin.drift.findings import DriftFinding
 
 _MAX_FRONT_MATTER = 200  # lines; front matter is a few
 _DASH_RE = re.compile(r"^\s*-\s*")  # YAML needs no indent before the dash of a list item
+_GLOB_TRIGGER_RE = re.compile(r"""^trigger\s*:\s*(["']?)glob\1(?:\s+#.*)?\s*$""")
 _COMMENT_RE = re.compile(r"(?:^|\s+)#.*$")
 _EMPTY = frozenset({"", "null", "~", ">", ">-", ">+", "|", "|-", "|+"})  # ``>-``: text below
+
+
+def _front_matter(text: str) -> list[str]:
+    """The lines from the opening ``---`` up to the closing one; ``[]`` without both."""
+    lines = text.removeprefix("\ufeff").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+    end = next(
+        (i for i in range(1, min(len(lines), _MAX_FRONT_MATTER)) if lines[i].strip() == "---"),
+        None,
+    )
+    return [] if end is None else lines[:end]
 
 
 def front_matter_globs(text: str, key: str = "globs") -> list[tuple[int, str]]:
@@ -39,15 +59,8 @@ def front_matter_globs(text: str, key: str = "globs") -> list[tuple[int, str]]:
     Reads ``globs: a, b``, ``globs: ["a", "b"]`` and a block list (``globs:`` followed by
     ``- a`` lines), where ``globs`` is ``key``. A comma inside braces (``*.{ts,tsx}``) does not
     separate two globs."""
-    lines = text.removeprefix("\ufeff").splitlines()
-    if not lines or lines[0].strip() != "---":
-        return []
-    end = next(
-        (i for i in range(1, min(len(lines), _MAX_FRONT_MATTER)) if lines[i].strip() == "---"),
-        None,
-    )
-    if end is None:
-        return []
+    lines = _front_matter(text)
+    end = len(lines)
     key_re = re.compile(rf"^{key}\s*:\s*(?P<value>.*)$")
     found: list[tuple[int, str]] = []
     i = 1
@@ -121,17 +134,19 @@ def glob_matches_any(glob: str, tree: Tree, base: str = "") -> bool:
     return False
 
 
-def _glob_key(path: str) -> str:
-    """The front matter key that holds a rule file's globs, ``""`` for other files."""
+def _glob_key(path: str, text: str) -> str:
+    """The front matter key whose globs decide when a rule file applies, ``""`` without one."""
     if path.endswith(".mdc"):
+        return "globs"
+    if is_windsurf_rule(path) and any(map(_GLOB_TRIGGER_RE.match, _front_matter(text))):
         return "globs"
     return "applyTo" if is_copilot_instructions(path) else ""
 
 
 def _rule_base(path: str) -> str:
-    """The folder that holds the ``.cursor`` or ``.github`` folder of a rule file: ``""`` at the
-    root."""
-    for rules in (".cursor/rules/", ".github/instructions/"):
+    """The folder that holds the ``.cursor``, ``.windsurf`` or ``.github`` folder of a rule file:
+    ``""`` at the root."""
+    for rules in (".cursor/rules/", ".windsurf/rules/", ".github/instructions/"):
         head, found, _ = path.partition(rules)
         if found:
             return head
@@ -156,7 +171,7 @@ def agent_glob_findings(
         return []
     findings: list[DriftFinding] = []
     for path, text in docs:
-        key = _glob_key(path)
+        key = _glob_key(path, text)
         if roles.get(path) != DocRole.AGENT or not key:
             continue
         base = _rule_base(path)

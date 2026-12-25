@@ -68,6 +68,7 @@ longer has, every agent working on the project is misled. `glowfin drift` checks
 - `.github/instructions/**/*.instructions.md` (Copilot's instructions for particular files; its
   subfolders are read as topics, so `testing/` or `design/` there is still checked)
 - `.cursor/rules/*.md` and `.cursor/rules/*.mdc`
+- `.windsurf/rules/*.md`
 - `.windsurfrules` and `.clinerules` (a file, or a folder of rule files)
 
 They get the role `agent`, so they are read like current documentation: removed names, commands,
@@ -75,13 +76,15 @@ flags, environment variables, files and changed defaults are found, with the sam
 Markdown report lists them first, under **Agent instructions**, and GitHub annotations are titled
 *Stale agent instructions*.
 
-A Cursor rule starts with front matter whose `globs` say which files it applies to, and Copilot's
-`.instructions.md` files do the same with `applyTo` (a comma-separated string or a YAML list). A
-glob that matches no file in the repository is reported as stale at `medium` confidence. When
-another glob of the rule does match, one that names no folder (`**/*.c`) isn't reported: a list of
-file types may hold some that the project doesn't use. The finding isn't `high`, so `--ci` doesn't
-fail on it unless you pass `--fail-on medium`: a glob can name files that no commit holds, such as
-an ignored build folder. For a rule in a subfolder (`packages/web/.cursor/rules/` or
+Cursor and Windsurf rules start with front matter whose `globs` say which files they apply to, and
+Copilot's `.instructions.md` files do the same with `applyTo` (a comma-separated string or a YAML
+list). A glob that matches no file in the repository is reported as stale at `medium` confidence.
+When another glob of the rule does match, one that names no folder (`**/*.c`) isn't reported: a
+list of file types may hold some that the project doesn't use. Globs are checked in Cursor's `.mdc`
+rules and Copilot's `.instructions.md` files, and in Windsurf rules only with `trigger: glob`. The
+finding isn't `high`, so `--ci` doesn't fail on it unless you pass `--fail-on medium`: a glob can
+name files that no commit holds, such as an ignored build folder. For a rule in a subfolder
+(`packages/web/.cursor/rules/`, `packages/web/.windsurf/rules/` or
 `packages/web/.github/instructions/`), a glob may match relative to that folder or to the
 repository root.
 
