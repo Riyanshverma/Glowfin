@@ -163,6 +163,74 @@ def test_remove_asks_first_and_leaves_the_folder(indexed: tuple[Any, str], tmp_p
     assert "No repositories yet" in run("list").output
 
 
+@pytest.fixture
+def collision(
+    indexed: tuple[Any, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, str, str]:
+    """Run from inside demo, which has a folder web/, with another repository named web."""
+    state, demo_id = indexed
+    (tmp_path / "demo" / "web").mkdir()
+    other = tmp_path / "elsewhere" / "web"
+    other.mkdir(parents=True)
+    (other / "routes.py").write_text((tmp_path / "demo" / "router.py").read_text())
+    web_id = state.pipeline.index(other, name="web").repo_id
+    state.metadata.create_conversation("chat", demo_id, "About demo")
+    state.metadata.save_drift_report(demo_id, {"counts": {}})
+    monkeypatch.chdir(tmp_path / "demo")
+    return state, demo_id, web_id
+
+
+def test_status_prefers_a_name_to_a_subfolder(collision: tuple[Any, str, str]) -> None:
+    result = run("status", "web", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["id"] == collision[2]
+
+
+def test_ask_prefers_a_name_to_a_subfolder(collision: tuple[Any, str, str]) -> None:
+    result = run("ask", "how does routing work", "--repo", "web", "--json")
+    assert json.loads(result.stdout)["repo"]["name"] == "web", result.output
+
+
+def test_remove_prefers_a_name_to_a_subfolder(collision: tuple[Any, str, str]) -> None:
+    state, demo_id, web_id = collision
+    result = run("remove", "web", "--yes")
+    assert result.exit_code == 0, result.output
+    assert state.metadata.get_repo(web_id) is None
+    assert state.metadata.get_repo(demo_id) is not None
+    assert len(state.metadata.list_conversations(demo_id)) == 1
+    assert state.metadata.latest_drift_report(demo_id) is not None
+
+
+@pytest.mark.parametrize(
+    ("cwd", "target"), [("", "demo/svc"), ("", "demo/router.py"), ("demo/svc", ".")]
+)
+def test_remove_refuses_a_path_inside_a_repository(
+    indexed: tuple[Any, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cwd: str,
+    target: str,
+) -> None:
+    state, repo_id = indexed
+    (tmp_path / "demo" / "svc").mkdir()
+    monkeypatch.chdir(tmp_path / cwd)
+    result = run("remove", target, "--yes")
+    assert result.exit_code == 2, result.output
+    assert f"all of demo: glowfin remove {repo_id[:8]}" in " ".join(result.stderr.split())
+    assert state.metadata.get_repo(repo_id) is not None
+
+
+def test_remove_without_a_name_works_from_a_subfolder(
+    indexed: tuple[Any, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, repo_id = indexed
+    (tmp_path / "demo" / "svc").mkdir()
+    monkeypatch.chdir(tmp_path / "demo" / "svc")
+    result = run("remove", "--yes")
+    assert result.exit_code == 0, result.output
+    assert state.metadata.get_repo(repo_id) is None
+
+
 def test_config_set_show_unset(indexed: tuple[Any, str]) -> None:
     assert run("config", "set", "model", "llama-3.3-70b").exit_code == 0
     assert run("config", "set", "budget", "150,000").exit_code == 0
