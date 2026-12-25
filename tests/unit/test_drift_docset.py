@@ -136,6 +136,13 @@ AGENT_FILES = (
     ".windsurfrules",
     ".clinerules",
     ".clinerules/01-style.md",
+    ".windsurf/rules/style.md",
+    ".windsurf/rules/python/naming.md",
+    "packages/web/.windsurf/rules/ui.md",
+    ".windsurf/rules/changelog.md",
+    ".windsurf/rules/license.md",
+    ".windsurf/rules/roadmap.md",
+    ".windsurf/rules/security.md",
 )
 
 
@@ -158,6 +165,8 @@ def test_agent_instruction_files_have_their_own_role(path: str) -> None:
         ".github/workflows/ci.yml",
         ".cursor/mcp.json",
         ".cursor/rules.md",
+        ".windsurf/rules.md",
+        ".windsurf/workflows/deploy.md",
         "src/agents/AGENTS.py",
     ],
 )

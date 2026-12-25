@@ -5,8 +5,8 @@ closely, so one that names something the code no longer has misleads every agent
 project. Their words are checked like any documentation (:mod:`glowfin.drift.references`,
 :mod:`glowfin.drift.values`). This module adds what only these files have.
 
-A Cursor rule (``.mdc``) starts with front matter whose ``globs`` say which files the rule is
-about::
+A Cursor rule (``.mdc``) or a Windsurf rule (``.windsurf/rules/*.md``) starts with front matter
+whose ``globs`` say which files the rule is about::
 
     ---
     description: Style of the API handlers
@@ -14,7 +14,8 @@ about::
     alwaysApply: false
     ---
 
-A glob that matches no file in the repository is stale: the rule never applies. The front matter
+A glob that matches no file in the repository is stale: the rule never applies. A Windsurf rule
+applies by its globs only with ``trigger: glob``, so they are checked only then. The front matter
 is read line by line and not as YAML, because Cursor writes ``globs: *.ts``, which is not valid
 YAML (``*`` starts an alias).
 """
@@ -24,21 +25,19 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-from glowfin.drift.docset import DocRole, Tree, glob_matches
+from glowfin.drift.docset import DocRole, Tree, glob_matches, is_windsurf_rule
 from glowfin.drift.findings import DriftFinding
 
 _MAX_FRONT_MATTER = 200  # lines; front matter is a few
 _KEY_RE = re.compile(r"^globs\s*:\s*(?P<value>.*)$")
 _ITEM_RE = re.compile(r"^\s+-\s*(?P<value>.*)$")
+_GLOB_TRIGGER_RE = re.compile(r"""^trigger\s*:\s*(["']?)glob\1(?:\s+#.*)?\s*$""")
 _COMMENT_RE = re.compile(r"\s+#.*$")
 _EMPTY = frozenset({"", "null", "~"})
 
 
-def front_matter_globs(text: str) -> list[tuple[int, str]]:
-    """The globs in a rule file's front matter, each with its 1-based line.
-
-    Reads ``globs: a, b``, ``globs: ["a", "b"]`` and a block list (``globs:`` followed by
-    ``- a`` lines). A comma inside braces (``*.{ts,tsx}``) does not separate two globs."""
+def _front_matter(text: str) -> list[str]:
+    """The lines from the opening ``---`` up to the closing one; ``[]`` without both."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return []
@@ -46,8 +45,16 @@ def front_matter_globs(text: str) -> list[tuple[int, str]]:
         (i for i in range(1, min(len(lines), _MAX_FRONT_MATTER)) if lines[i].strip() == "---"),
         None,
     )
-    if end is None:
-        return []
+    return [] if end is None else lines[:end]
+
+
+def front_matter_globs(text: str) -> list[tuple[int, str]]:
+    """The globs in a rule file's front matter, each with its 1-based line.
+
+    Reads ``globs: a, b``, ``globs: ["a", "b"]`` and a block list (``globs:`` followed by
+    ``- a`` lines). A comma inside braces (``*.{ts,tsx}``) does not separate two globs."""
+    lines = _front_matter(text)
+    end = len(lines)
     found: list[tuple[int, str]] = []
     i = 1
     while i < end:
@@ -117,9 +124,20 @@ def glob_matches_any(glob: str, tree: Tree, base: str = "") -> bool:
 
 
 def _rule_base(path: str) -> str:
-    """The folder that holds the ``.cursor`` folder of a rule file: ``""`` at the root."""
-    head, found, _ = path.partition(".cursor/rules/")
-    return head if found else ""
+    """The folder that holds the ``.cursor`` or ``.windsurf`` folder of a rule file: ``""`` at the
+    root."""
+    for folder in (".cursor/rules/", ".windsurf/rules/"):
+        head, found, _ = path.partition(folder)
+        if found:
+            return head
+    return ""
+
+
+def _globs_apply(path: str, text: str) -> bool:
+    """Whether the ``globs`` of the rule file at ``path`` decide when it applies."""
+    if path.endswith(".mdc"):
+        return True
+    return is_windsurf_rule(path) and any(map(_GLOB_TRIGGER_RE.match, _front_matter(text)))
 
 
 def agent_glob_findings(
@@ -133,7 +151,7 @@ def agent_glob_findings(
         return []
     findings: list[DriftFinding] = []
     for path, text in docs:
-        if roles.get(path) != DocRole.AGENT or not path.endswith(".mdc"):
+        if roles.get(path) != DocRole.AGENT or not _globs_apply(path, text):
             continue
         base = _rule_base(path)
         for line, glob in front_matter_globs(text):
