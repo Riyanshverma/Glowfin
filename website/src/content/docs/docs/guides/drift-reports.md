@@ -75,8 +75,9 @@ Markdown report lists them first, under **Agent instructions**, and GitHub annot
 *Stale agent instructions*.
 
 Cursor and Windsurf rules start with front matter whose `globs` say which files they apply to. A
-glob that matches no file in the repository is reported as stale at `medium` confidence, because
-the rule never applies. Globs are checked in Cursor's `.mdc` rules, and in Windsurf rules only with
+glob that matches no file in the repository is reported as stale at `medium` confidence. When
+another glob of the rule does match, one that names no folder (`**/*.c`) isn't reported: a list of
+file types may hold some that the project doesn't use. Globs are checked in Cursor's `.mdc` rules, and in Windsurf rules only with
 `trigger: glob`. The finding isn't `high`, so `--ci` doesn't fail on it unless you pass
 `--fail-on medium`: a glob can name files that no commit holds, such as an ignored build folder.
 For a rule in a subfolder (`packages/web/.cursor/rules/` or `packages/web/.windsurf/rules/`), a

@@ -28,6 +28,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -293,13 +294,22 @@ def repo_dismissals(root: str | Path) -> dict[str, str]:
     return {fid: why for fid, why in DocRules.load(Path(root)).dismissed if fid}
 
 
+@lru_cache(maxsize=1024)
+def _double_star_variants(pattern: str) -> tuple[str, ...]:
+    """``pattern`` with each ``**/`` kept or left out, since each one is zero or more folders and
+    ``fnmatch`` wants at least one. Only for the first 8: each doubles the variants."""
+    *parts, last = pattern.split("**/", 8)
+    variants = [""]
+    for part in parts:
+        variants = [f"{v}{part}{folders}" for v in variants for folders in ("**/", "")]
+    return tuple(v + last for v in variants)
+
+
 def _matches(path: str, pattern: str) -> bool:
     pattern = pattern.removeprefix("./")
     if pattern.endswith("/"):
         pattern += "**"
-    return fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(
-        path, pattern.replace("**/", "")
-    )
+    return any(fnmatch.fnmatchcase(path, variant) for variant in _double_star_variants(pattern))
 
 
 def glob_matches(path: str, pattern: str) -> bool:

@@ -14,8 +14,8 @@ whose ``globs`` say which files the rule is about::
     alwaysApply: false
     ---
 
-A glob that matches no file in the repository is stale: the rule never applies. A Windsurf rule
-applies by its globs only with ``trigger: glob``, so they are checked only then. The front matter
+A glob that matches no file in the repository is stale. A Windsurf rule applies by its globs only
+with ``trigger: glob``, so they are checked only then. The front matter
 is read line by line and not as YAML, because Cursor writes ``globs: *.ts``, which is not valid
 YAML (``*`` starts an alias).
 """
@@ -140,10 +140,17 @@ def _globs_apply(path: str, text: str) -> bool:
     return is_windsurf_rule(path) and any(map(_GLOB_TRIGGER_RE.match, _front_matter(text)))
 
 
+def _names_a_folder(glob: str) -> bool:
+    """Whether ``glob`` names a folder (``docs/**``), not just a kind of file (``**/*.c``)."""
+    return "/" in glob.lstrip("./").replace("**/", "")
+
+
 def agent_glob_findings(
     docs: list[tuple[str, str]], tree: Tree, roles: Mapping[str, DocRole]
 ) -> list[DriftFinding]:
-    """The globs in the rule files of ``docs`` (path, text) that match no file of ``tree``.
+    """The globs in the rule files of ``docs`` (path, text) that match no file of ``tree``. While
+    another glob of the rule matches, only those that name a folder: a list of file types
+    (``**/*.py, **/*.c``) may hold some that the project doesn't use.
 
     Medium confidence: a glob may be about files that no commit holds (a build folder that is
     ignored), so it is for a person to look at, and ``--ci`` doesn't fail on it by default."""
@@ -154,8 +161,11 @@ def agent_glob_findings(
         if roles.get(path) != DocRole.AGENT or not _globs_apply(path, text):
             continue
         base = _rule_base(path)
-        for line, glob in front_matter_globs(text):
-            if glob.startswith("!") or glob_matches_any(glob, tree, base):
+        globs = [(line, g) for line, g in front_matter_globs(text) if not g.startswith("!")]
+        dead = [(line, g) for line, g in globs if not glob_matches_any(g, tree, base)]
+        applies = len(dead) < len(globs)
+        for line, glob in dead:
+            if applies and not _names_a_folder(glob):
                 continue
             findings.append(
                 DriftFinding(
@@ -164,8 +174,8 @@ def agent_glob_findings(
                     doc_line=line,
                     status="stale",
                     score=1.0,
-                    reason=f"The glob `{glob}` matches no file in the repository, so the rule "
-                    "never applies.",
+                    reason=f"The glob `{glob}` matches no file in the repository"
+                    + ("." if applies else ", so the rule never applies."),
                     kind="reference",
                     subject=glob,
                     confidence="medium",

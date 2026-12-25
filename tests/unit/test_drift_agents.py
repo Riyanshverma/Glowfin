@@ -215,11 +215,35 @@ def _rule_project(root: Path, globs: str, extra: tuple[str, str] | None = None) 
 def test_a_rule_whose_glob_matches_nothing_is_reported(tmp_path: Path) -> None:
     _rule_project(tmp_path, "src/**/*.py, docs/**/*.md, *.{ts,tsx}")
     found = _stale(_drift(tmp_path), ".cursor/rules/style.mdc")
-    assert set(found) == {"docs/**/*.md", "*.{ts,tsx}"}
+    assert set(found) == {"docs/**/*.md"}  # the rule applies to src/, so `*.{ts,tsx}` is no problem
     finding = found["docs/**/*.md"]
     assert (finding.doc_line, finding.doc_role, finding.confidence) == (3, "agent", "medium")
     assert finding.kind == "reference" and finding.status == "stale"
     assert "matches no file" in finding.reason
+    assert "never applies" not in finding.reason
+
+
+@pytest.mark.parametrize("rule", [".cursor/rules/style.mdc", ".windsurf/rules/style.md"])
+@pytest.mark.parametrize(
+    ("globs", "stale"),
+    [
+        ("**/*.py, **/*.c, *.go, Dockerfile", set()),  # a list of file types, one of them used
+        ("**/*.py, docs/**, **/lib/*.py", {"docs/**", "**/lib/*.py"}),  # a missing folder
+        ("**/*.c, *.go, !**/*.py", {"**/*.c", "*.go"}),  # nothing matches: the rule is dead
+    ],
+)
+def test_a_file_type_is_stale_only_when_the_whole_rule_is(
+    tmp_path: Path, rule: str, globs: str, stale: set[str]
+) -> None:
+    _write(tmp_path, rule, f"---\ntrigger: glob\nglobs: {globs}\n---\nBe brief.\n")
+    _write(tmp_path, "src/app/main.py", "def main():\n    return 1\n")
+    _git(tmp_path, "init", "-q", ".")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "one")
+    found = _stale(_drift(tmp_path), rule)
+    assert set(found) == stale
+    dead = "**/*.py" not in globs.split(", ")
+    assert all(("never applies" in f.reason) is dead for f in found.values())
 
 
 def test_a_rule_whose_globs_all_match_is_left_alone(tmp_path: Path) -> None:
