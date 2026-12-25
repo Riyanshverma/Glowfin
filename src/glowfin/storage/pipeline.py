@@ -66,8 +66,8 @@ logger = get_logger("storage.pipeline")
 # indexes rebuild in full instead of mixing old and new files. 2: named module-level chunks,
 # statement-boundary windows, Go methods named after their receiver. 3: Rust impls named after
 # the implementing type (not the trait, not <anonymous> when generic), Java enum constants with
-# bodies own their methods.
-_CHUNKER_VERSION = 3
+# bodies own their methods. 4: Rust `///` doc comments kept with the definition they describe.
+_CHUNKER_VERSION = 4
 # Chunks embedded between writes to the vector table (and progress saves).
 _VECTOR_BATCH = 256
 _FETCH_BATCH = 500

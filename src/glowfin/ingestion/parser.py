@@ -578,9 +578,13 @@ class _Extractor:
         sibling = outer.prev_named_sibling
         expected = start - 1
         while sibling is not None and sibling.type in _ATTACHED_TYPES:
-            if sibling.end_point[0] != expected:
+            # tree-sitter-rust ends `///` and `//!` comments at column 0 of the next line.
+            end_row = sibling.end_point[0] - (sibling.end_point[1] == 0)
+            if end_row != expected:
                 break  # a blank line separates it from the definition
-            doc_lines.insert(0, self._text(sibling))
+            if any(c.type == "inner_doc_comment_marker" for c in sibling.children):
+                break  # `//!` and `/*! */` document the file or module around them
+            doc_lines.insert(0, self._text(sibling).rstrip())
             start = sibling.start_point[0]
             expected = start - 1
             sibling = sibling.prev_named_sibling
