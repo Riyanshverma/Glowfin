@@ -11,6 +11,7 @@ from glowfin.drift.docset import (
     DocRules,
     Tree,
     classify,
+    glob_matches,
     is_agent_file,
     is_doc_path,
     repo_dismissals,
@@ -230,3 +231,19 @@ def test_a_folder_of_copilot_instructions_is_a_topic(folder: str) -> None:
 )
 def test_folders_above_the_instructions_still_count(path: str, role: DocRole) -> None:
     assert classify(path).role == role
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "matches"),
+    [
+        ("**/src/**/*.ts", "packages/web/src/index.ts", True),
+        ("**/src/**/*.ts", "packages/web/src/ui/button.ts", True),
+        ("**/src/**/*.ts", "src/index.ts", True),
+        ("**/src/**/*.ts", "packages/web/lib/index.ts", False),
+        ("**/src/**/*.ts", "packages/web/mysrc/index.ts", False),
+        ("a/**/b/**/*.ts", "a/x/b/c.ts", True),
+        ("**/" * 40 + "*.zz", "src/index.ts", False),  # must not try 2^40 patterns
+    ],
+)
+def test_each_double_star_is_zero_or_more_folders(pattern: str, path: str, matches: bool) -> None:
+    assert glob_matches(path, pattern) is matches

@@ -77,12 +77,13 @@ Markdown report lists them first, under **Agent instructions**, and GitHub annot
 
 A Cursor rule starts with front matter whose `globs` say which files it applies to, and Copilot's
 `.instructions.md` files do the same with `applyTo` (a comma-separated string or a YAML list). A
-glob that matches no file in the repository is reported as stale at `medium` confidence, because it
-never makes the rule apply. It isn't `high`, so `--ci` doesn't fail on it unless you pass
-`--fail-on medium`: a glob can name files that no commit holds, such as an ignored build folder.
-A rule in a subfolder (`packages/web/.cursor/rules/` or `packages/web/.github/instructions/`) may
-name files relative to that folder or to the repository root: a glob that matches either way isn't
-reported.
+glob that matches no file in the repository is reported as stale at `medium` confidence. When
+another glob of the rule does match, one that names no folder (`**/*.c`) isn't reported: a list of
+file types may hold some that the project doesn't use. The finding isn't `high`, so `--ci` doesn't
+fail on it unless you pass `--fail-on medium`: a glob can name files that no commit holds, such as
+an ignored build folder. For a rule in a subfolder (`packages/web/.cursor/rules/` or
+`packages/web/.github/instructions/`), a glob may match relative to that folder or to the
+repository root.
 
 A file that carries a "DO NOT EDIT" marker, because a tool writes it from another source, isn't
 checked. To leave an agent file out, or to dismiss one finding, use `exclude` or

@@ -15,9 +15,8 @@ about::
     ---
 
 Copilot's ``.github/instructions/**/*.instructions.md`` files do the same with ``applyTo``. A glob
-that matches no file in the repository is stale: it never makes the rule apply. The front matter is
-read line by line and not as YAML, because Cursor writes ``globs: *.ts``, which is not valid YAML
-(``*`` starts an alias).
+that matches no file in the repository is stale. The front matter is read line by line and not as
+YAML, because Cursor writes ``globs: *.ts``, which is not valid YAML (``*`` starts an alias).
 """
 
 from __future__ import annotations
@@ -29,9 +28,9 @@ from glowfin.drift.docset import DocRole, Tree, glob_matches, is_copilot_instruc
 from glowfin.drift.findings import DriftFinding
 
 _MAX_FRONT_MATTER = 200  # lines; front matter is a few
-_ITEM_RE = re.compile(r"^\s*-\s*(?P<value>.*)$")  # YAML needs no indent before the dash
+_DASH_RE = re.compile(r"^\s*-\s*")  # YAML needs no indent before the dash of a list item
 _COMMENT_RE = re.compile(r"(?:^|\s+)#.*$")
-_EMPTY = frozenset({"", "null", "~"})
+_EMPTY = frozenset({"", "null", "~", ">", ">-", ">+", "|", "|-", "|+"})  # ``>-``: text below
 
 
 def front_matter_globs(text: str, key: str = "globs") -> list[tuple[int, str]]:
@@ -40,7 +39,7 @@ def front_matter_globs(text: str, key: str = "globs") -> list[tuple[int, str]]:
     Reads ``globs: a, b``, ``globs: ["a", "b"]`` and a block list (``globs:`` followed by
     ``- a`` lines), where ``globs`` is ``key``. A comma inside braces (``*.{ts,tsx}``) does not
     separate two globs."""
-    lines = text.splitlines()
+    lines = text.removeprefix("\ufeff").splitlines()
     if not lines or lines[0].strip() != "---":
         return []
     end = next(
@@ -49,30 +48,32 @@ def front_matter_globs(text: str, key: str = "globs") -> list[tuple[int, str]]:
     )
     if end is None:
         return []
-    found: list[tuple[int, str]] = []
     key_re = re.compile(rf"^{key}\s*:\s*(?P<value>.*)$")
+    found: list[tuple[int, str]] = []
     i = 1
     while i < end:
         match = key_re.match(lines[i])
         i += 1
         if not match:
             continue
-        value = _COMMENT_RE.sub("", match.group("value")).strip()
-        if value:
+        value = match.group("value")
+        open_list = value.startswith("[") and value.count("[") > value.count("]")
+        if open_list:
+            value = value[1:]
+        while True:  # the value may go on over later lines, up to the next key
+            value = _COMMENT_RE.sub("", value).strip()
+            if open_list:
+                value = value.removesuffix("]")
             found += [(i, glob) for glob in _split(value)]
-            continue
-        while i < end and (item := _ITEM_RE.match(lines[i])):
-            found += [
-                (i + 1, glob) for glob in _split(_COMMENT_RE.sub("", item.group("value")).strip())
-            ]
+            if i >= end or (lines[i] and lines[i][0] not in " \t-#]"):
+                break
+            value = _DASH_RE.sub("", lines[i])
             i += 1
     return found
 
 
 def _split(value: str) -> list[str]:
     """``a, b`` or ``["a", "b"]`` as globs; commas inside braces stay."""
-    if value.startswith((">", "|")) or (value.startswith("[") and "]" not in value):
-        return []  # goes on over later lines: better unchecked than read as a glob
     if value.startswith("[") and value.endswith("]"):
         value = value[1:-1]
     parts: list[str] = []
@@ -110,9 +111,7 @@ def glob_matches_any(glob: str, tree: Tree, base: str = "") -> bool:
     ``packages/web/.cursor/rules/x.mdc``). Cursor's own pages disagree on whether such a rule's
     globs are relative to that folder or to the repository root, so a glob that matches either
     way is not stale."""
-    # Each `**/` may be empty on its own (`**/tests/**/*.py` matches `pkg/tests/a.py`), and a
-    # leading `/` means the repository root. Only the first 8, since each doubles the patterns.
-    patterns = expand_braces(glob.removeprefix("/").replace("**/", "{**/,}", 8))
+    patterns = expand_braces(glob.removeprefix("/"))  # a leading `/` is the repository root
     for path in tree.files:
         candidates = [path]
         if base and path.startswith(base):
@@ -139,10 +138,17 @@ def _rule_base(path: str) -> str:
     return ""
 
 
+def _names_a_folder(glob: str) -> bool:
+    """Whether ``glob`` names a folder (``docs/**``), not just a kind of file (``**/*.c``)."""
+    return "/" in glob.lstrip("./").replace("**/", "")
+
+
 def agent_glob_findings(
     docs: list[tuple[str, str]], tree: Tree, roles: Mapping[str, DocRole]
 ) -> list[DriftFinding]:
-    """The globs in the rule files of ``docs`` (path, text) that match no file of ``tree``.
+    """The globs in the rule files of ``docs`` (path, text) that match no file of ``tree``. While
+    another glob of the rule matches, only those that name a folder: a list of file types
+    (``**/*.py, **/*.c``) may hold some that the project doesn't use.
 
     Medium confidence: a glob may be about files that no commit holds (a build folder that is
     ignored), so it is for a person to look at, and ``--ci`` doesn't fail on it by default."""
@@ -154,8 +160,11 @@ def agent_glob_findings(
         if roles.get(path) != DocRole.AGENT or not key:
             continue
         base = _rule_base(path)
-        for line, glob in front_matter_globs(text, key):
-            if glob.startswith("!") or glob_matches_any(glob, tree, base):
+        globs = [(line, g) for line, g in front_matter_globs(text, key) if not g.startswith("!")]
+        dead = [(line, g) for line, g in globs if not glob_matches_any(g, tree, base)]
+        applies = len(dead) < len(globs)
+        for line, glob in dead:
+            if applies and not _names_a_folder(glob):
                 continue
             findings.append(
                 DriftFinding(
@@ -164,8 +173,8 @@ def agent_glob_findings(
                     doc_line=line,
                     status="stale",
                     score=1.0,
-                    reason=f"The glob `{glob}` matches no file in the repository, so it never "
-                    "makes the rule apply.",
+                    reason=f"The glob `{glob}` matches no file in the repository"
+                    + ("." if applies else ", so the rule never applies."),
                     kind="reference",
                     subject=glob,
                     confidence="medium",

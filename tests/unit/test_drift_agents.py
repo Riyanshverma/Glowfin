@@ -180,18 +180,24 @@ def test_apply_to_is_read_as_a_string_or_a_list(front: str, lines: tuple[int, in
 
 
 @pytest.mark.parametrize(
-    "front",
+    ("front", "expected"),
     [
-        "applyTo: >\n  a/*.ts",
-        "applyTo: >-\n  a/*.ts",
-        "applyTo: |\n  a/*.ts",
-        'applyTo: [\n  "a/*.ts",\n]',
-        'applyTo: ["a/*.ts",\n  "b/*.tsx"]',
-        "applyTo: # nothing yet",
+        ("applyTo: >-\n  a/*.ts,\n  b/*.ts", [(3, "a/*.ts"), (4, "b/*.ts")]),
+        ("applyTo: |\n  a/*.ts", [(3, "a/*.ts")]),
+        ('applyTo: [\n  "a/*.ts",\n  "b/*.ts"\n]', [(3, "a/*.ts"), (4, "b/*.ts")]),
+        ('applyTo: ["a/[id]/*.ts", # one\n  "b/*.ts"]', [(2, "a/[id]/*.ts"), (3, "b/*.ts")]),
+        ('applyTo:\n  "a/*.ts,b/*.ts"', [(3, "a/*.ts"), (3, "b/*.ts")]),
+        ("applyTo:\n  # TypeScript\n  - a/*.ts\n\n  - b/*.ts", [(4, "a/*.ts"), (6, "b/*.ts")]),
+        ("applyTo: # nothing yet", []),
     ],
 )
-def test_a_value_on_later_lines_is_skipped_rather_than_guessed(front: str) -> None:
-    assert front_matter_globs(f"---\n{front}\n---\n", "applyTo") == []
+def test_a_value_may_go_on_over_later_lines(front: str, expected: list[tuple[int, str]]) -> None:
+    text = f"---\n{front}\nexcludeAgent: code-review\n---\n"
+    assert front_matter_globs(text, "applyTo") == expected
+
+
+def test_a_byte_order_mark_before_the_front_matter_is_ignored() -> None:
+    assert front_matter_globs("\ufeff---\nglobs: a/*\n---\n") == [(2, "a/*")]
 
 
 def test_only_the_asked_for_key_is_read() -> None:
@@ -265,6 +271,7 @@ def test_a_double_star_glob_that_matches_nothing_stays_stale(glob: str, path: st
     assert not glob_matches_any(glob, Tree.of([path]))
 
 
+COPILOT_FILE = ".github/instructions/api.instructions.md"
 RULE = """\
 ---
 description: Style of the app
@@ -288,11 +295,36 @@ def _rule_project(root: Path, globs: str, extra: tuple[str, str] | None = None) 
 def test_a_rule_whose_glob_matches_nothing_is_reported(tmp_path: Path) -> None:
     _rule_project(tmp_path, "src/**/*.py, docs/**/*.md, *.{ts,tsx}")
     found = _stale(_drift(tmp_path), ".cursor/rules/style.mdc")
-    assert set(found) == {"docs/**/*.md", "*.{ts,tsx}"}
+    assert set(found) == {"docs/**/*.md"}  # the rule applies to src/, so `*.{ts,tsx}` is no problem
     finding = found["docs/**/*.md"]
     assert (finding.doc_line, finding.doc_role, finding.confidence) == (3, "agent", "medium")
     assert finding.kind == "reference" and finding.status == "stale"
     assert "matches no file" in finding.reason
+    assert "never applies" not in finding.reason
+
+
+@pytest.mark.parametrize("rule", [".cursor/rules/style.mdc", COPILOT_FILE])
+@pytest.mark.parametrize(
+    ("globs", "stale"),
+    [
+        ("**/*.py, **/*.c, *.go, Dockerfile", set()),  # a list of file types, one of them used
+        ("**/*.py, docs/**, **/lib/*.py", {"docs/**", "**/lib/*.py"}),  # a missing folder
+        ("**/*.c, *.go, !**/*.py", {"**/*.c", "*.go"}),  # nothing matches: the rule is dead
+    ],
+)
+def test_a_file_type_is_stale_only_when_the_whole_rule_is(
+    tmp_path: Path, rule: str, globs: str, stale: set[str]
+) -> None:
+    key = "applyTo" if rule == COPILOT_FILE else "globs"
+    _write(tmp_path, rule, f"---\n{key}: {globs}\n---\nBe brief.\n")
+    _write(tmp_path, "src/app/main.py", "def main():\n    return 1\n")
+    _git(tmp_path, "init", "-q", ".")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "one")
+    found = _stale(_drift(tmp_path), rule)
+    assert set(found) == stale
+    dead = "**/*.py" not in globs.split(", ")
+    assert all(("never applies" in f.reason) is dead for f in found.values())
 
 
 def test_a_rule_whose_globs_all_match_is_left_alone(tmp_path: Path) -> None:
@@ -323,9 +355,6 @@ def test_a_nested_rule_with_folder_relative_globs_is_left_alone(tmp_path: Path) 
     _git(tmp_path, "commit", "-qm", "one")
     found = _stale(_drift(tmp_path), "packages/web/.cursor/rules/ui.mdc")
     assert set(found) == {"lib/**"}
-
-
-COPILOT_FILE = ".github/instructions/api.instructions.md"
 
 
 @pytest.mark.parametrize(
