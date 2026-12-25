@@ -252,6 +252,7 @@ class Definition:
     docstring: str = ""
     parent: str = ""  # qualified name of the enclosing definition, "" at the top level
     children: list[Definition] = field(default_factory=list)
+    code_line: int = 0  # where the definition itself starts, below its doc comment; 0: not set
 
     @property
     def qualified_name(self) -> str:
@@ -624,6 +625,7 @@ class _Extractor:
             signature=self._signature(node, inner),
             docstring=docstring.strip()[:_DOC_CHARS],
             parent=parent.qualified_name if parent else "",
+            code_line=outer.start_point[0] + 1,
         )
 
     # --- names, signatures, docs ----------------------------------------------------------
