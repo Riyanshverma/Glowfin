@@ -990,6 +990,11 @@ def _drift_llm(state: AppState) -> BaseLLMClient:
     return llm
 
 
+_NO_USABLE_ANSWER = (
+    "its reply was empty, cut short or unreadable. If this keeps happening, raise "
+    "`max_answer_tokens` under [generation] or use another model."
+)
+
 _DRIFT_STAGES = {
     "references": "Checking the names, commands and files the docs mention",
     "values": "Comparing documented values with the code",
@@ -1048,15 +1053,19 @@ async def run_drift(
     finally:
         if llm is not None:
             record_usage(state, llm, "drift")
-    if run.llm_error is not None:
-        reason = friendly_llm_error(run.llm_error)[0]
+    if run.llm_error is not None or run.llm_skipped:
         skipped = (
             "1 statement wasn't"
             if run.llm_skipped == 1
             else f"{run.llm_skipped} statements weren't"
         )
+        if run.llm_error is not None:
+            why = "The LLM stopped answering"
+            reason = friendly_llm_error(run.llm_error)[0]
+        else:
+            why, reason = "The LLM gave no usable answer", _NO_USABLE_ANSWER
         notice = (
-            f"The LLM stopped answering, so {skipped} checked: {reason} "
+            f"{why}, so {skipped} checked: {reason} "
             "Verdicts so far are cached; run again to check the rest."
         )
     reporter = _drift_reporter(state, repo, run)
@@ -1107,8 +1116,8 @@ async def check_statement(state: AppState, repo: RepoRecord, text: str) -> Drift
     first, then the LLM with the code the statement is about.
 
     Raises:
-        LLMUnavailableError: only the LLM could settle it, and it can't be reached
-            (user-facing message).
+        LLMUnavailableError: only the LLM could settle it, and it can't be reached or gave no
+            usable answer (user-facing message).
     """
     statement = Statement("<statement>", 1, text.strip(), "", code_spans(text))
     llm: BaseLLMClient | None = None
@@ -1134,6 +1143,10 @@ async def check_statement(state: AppState, repo: RepoRecord, text: str) -> Drift
             record_usage(state, llm, "check")
     if run.llm_error is not None:
         unavailable = friendly_llm_error(run.llm_error)[0]
+    elif run.llm_skipped:
+        unavailable = (
+            f"The LLM gave no usable answer, so the statement wasn't checked: {_NO_USABLE_ANSWER}"
+        )
     problems = [f for f in run.findings if f.status in {"stale", "contradicted"}]
     decided = problems or [f for f in run.findings if f.status == "supported"]
     if decided:

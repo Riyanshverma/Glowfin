@@ -16,7 +16,7 @@ from glowfin.cli import _common
 from glowfin.generation.llm.base import Message
 from glowfin.server import create_app
 from tests.e2e.conftest import FakeLLM, collect_sse, index_demo, make_state
-from tests.e2e.test_drift_endpoint import index_drift_demo
+from tests.e2e.test_drift_endpoint import _VERDICTS, index_drift_demo
 
 
 def _boom_llm() -> None:
@@ -83,6 +83,30 @@ def test_cli_drift_prints_friendly_notice_when_llm_unavailable(
     assert "glowfin config set-key anthropic" in err
     assert "Traceback" not in captured.out + captured.err
     assert "Names something that isn't in the code" in captured.out
+
+
+@pytest.mark.parametrize("reply", ["", "I can't help with that."], ids=["empty", "unreadable"])
+async def test_statements_the_llm_gives_no_verdict_on_are_reported(
+    tmp_path: Path, reply: str
+) -> None:
+    state = make_state(tmp_path, reply)
+    repo_id = index_drift_demo(state, tmp_path)
+    statement = 'The `handle_route` function strips the leading and trailing "/" characters.'
+    async with client_for(create_app(state=state)) as client:
+        report = (await client.post(f"/api/repos/{repo_id}/drift")).json()
+        check = await client.post(f"/api/repos/{repo_id}/check", json={"text": statement})
+    assert "gave no usable answer, so 1 statement wasn't checked" in report["notice"]
+    assert sorted(f["status"] for f in report["findings"]) == ["contradicted", "stale"]
+    assert check.status_code == 503
+    assert "the statement wasn't checked" in check.text
+
+
+async def test_a_fully_answered_drift_check_has_no_notice(tmp_path: Path) -> None:
+    state = make_state(tmp_path, _VERDICTS)
+    repo_id = index_drift_demo(state, tmp_path)
+    async with client_for(create_app(state=state)) as client:
+        report = (await client.post(f"/api/repos/{repo_id}/drift")).json()
+    assert "notice" not in report
 
 
 def test_cli_main_turns_unexpected_crash_into_clean_panel(
