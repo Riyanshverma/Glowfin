@@ -4,6 +4,7 @@ to the user as a short, friendly message, never a raw exception or a stack trace
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -94,11 +95,54 @@ async def test_statements_the_llm_gives_no_verdict_on_are_reported(
     statement = 'The `handle_route` function strips the leading and trailing "/" characters.'
     async with client_for(create_app(state=state)) as client:
         report = (await client.post(f"/api/repos/{repo_id}/drift")).json()
+        latest = (await client.get(f"/api/repos/{repo_id}/drift/latest")).json()
         check = await client.post(f"/api/repos/{repo_id}/check", json={"text": statement})
     assert "gave no usable answer, so 1 statement wasn't checked" in report["notice"]
-    assert sorted(f["status"] for f in report["findings"]) == ["contradicted", "stale"]
+    assert sorted(f["status"] for f in report["findings"]) == ["contradicted", "not_found", "stale"]
+    assert report["counts"]["not_found"] == 1
+    assert latest["counts"]["not_found"] == 1
+    (unchecked,) = [f for f in report["findings"] if f["status"] == "not_found"]
+    assert unchecked["claim"] == statement and unchecked["doc_file"] == "README.md"
+    assert unchecked["code_file"] is None and not unchecked["code_excerpt"]
+    assert "not checked" in unchecked["reason"].lower()
     assert check.status_code == 503
     assert "the statement wasn't checked" in check.text
+
+
+async def test_unanswered_stream_reports_notice_and_count(tmp_path: Path) -> None:
+    state = make_state(tmp_path, "")
+    repo_id = index_drift_demo(state, tmp_path)
+    async with client_for(create_app(state=state)) as client:
+        events = await collect_sse(client, "GET", f"/api/repos/{repo_id}/drift/stream")
+    assert any(event == "notice" and "wasn't checked" in data["message"] for event, data in events)
+    assert events[-1][0] == "done" and events[-1][1]["counts"]["not_found"] == 1
+
+
+async def test_unverifiable_verdict_has_no_availability_notice(tmp_path: Path) -> None:
+    reply = json.dumps([{"id": "S1", "verdict": "unverifiable", "reason": "Unclear."}])
+    state = make_state(tmp_path, reply)
+    repo_id = index_drift_demo(state, tmp_path)
+    async with client_for(create_app(state=state)) as client:
+        report = (await client.post(f"/api/repos/{repo_id}/drift")).json()
+    assert "notice" not in report and report["counts"]["not_found"] == 1
+
+
+async def test_check_without_evidence_keeps_its_original_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_evidence(*args: object) -> list:
+        return []
+
+    monkeypatch.setattr("glowfin.drift.runner._evidence", no_evidence)
+    state = make_state(tmp_path, "")
+    repo_id = index_drift_demo(state, tmp_path)
+    async with client_for(create_app(state=state)) as client:
+        response = await client.post(
+            f"/api/repos/{repo_id}/check", json={"text": "handle_route strips slashes."}
+        )
+    assert response.status_code == 200
+    assert response.json()["status"] == "not_found"
+    assert response.json()["reason"] == "No code related to this statement was found."
 
 
 async def test_a_fully_answered_drift_check_has_no_notice(tmp_path: Path) -> None:
