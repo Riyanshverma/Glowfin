@@ -619,6 +619,121 @@ def _ocaml_calls(tmp_path: Path, files: dict[str, str]) -> dict[str, list[str]]:
     return {d.name: [c.qualified_name for _, c in table.calls_in(d)] for d in table.defs}
 
 
+def _ocaml_resolved(tmp_path: Path, files: dict[str, str]) -> list[tuple]:
+    parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
+    store = SymbolStore("ocaml-regression", tmp_path)
+    parsed = [parser.parse_file(path, source, "ocaml") for path, source in files.items()]
+    store.replace_files([file_symbols(p, chunker.chunk_file(p)) for p in parsed])
+    table = store.load()
+    return [
+        (
+            r.file,
+            r.line,
+            r.qualifier,
+            r.name,
+            (d.file, d.qualified_name, d.start) if (d := table.resolve(r)) else None,
+        )
+        for r in table.refs
+    ]
+
+
+def test_ocaml_external_shadows_older_function(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                'let save x = x\nexternal save : int -> int = "c_save"\nlet run x = save x\n'
+            )
+        },
+    )
+    assert resolved == [("main.ml", 3, "", "save", ("main.ml", "save", 2))]
+
+
+def test_ocaml_recursive_modules_see_each_other(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "module type S = sig val g : int -> int end\n"
+                "module rec A : S = struct let g x = B.g x end\n"
+                "and B : S = struct let g x = x end\n"
+                "module C = struct let g x = D.g x end\n"
+                "module D = struct let g x = x end\n"
+            )
+        },
+    )
+    assert resolved == [
+        ("main.ml", 2, "B", "g", ("main.ml", "B.g", 3)),
+        ("main.ml", 4, "D", "g", None),
+    ]
+
+
+def test_ocaml_recursive_module_before_same_line_redefinition(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "module type S = sig val g : int -> int end\n"
+                "module rec A : S = struct let g x = B.g x end "
+                "and B : S = struct let g x = x end module B = Other.B\n"
+            )
+        },
+    )
+    assert resolved == [("main.ml", 2, "B", "g", ("main.ml", "B.g", 2))]
+
+
+def test_ocaml_qualified_calls_through_opens(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "files.ml": "module Sub = struct let deep x = x end\n",
+            "main.ml": (
+                "open Files\nlet from_file x = Sub.deep x\n"
+                "module Local = struct module Sub = struct let deep x = x end end\n"
+                "let from_local x = let open Local in Sub.deep x\n"
+                "module Sub = struct let other x = x end\n"
+                "let shadowed x = Sub.deep x\n"
+                "module Outer = struct module Sub = struct let deep x = x end end\n"
+                "open Outer\nlet later_open x = Sub.deep x\n"
+                "module Empty = struct module Sub = struct let other x = x end end\n"
+                "open Empty\nlet blocked x = Sub.deep x\n"
+            ),
+        },
+    )
+    assert resolved == [
+        ("main.ml", 2, "Sub", "deep", ("files.ml", "Sub.deep", 1)),
+        ("main.ml", 4, "Sub", "deep", ("main.ml", "Local.Sub.deep", 3)),
+        ("main.ml", 6, "Sub", "deep", None),
+        ("main.ml", 9, "Sub", "deep", ("main.ml", "Outer.Sub.deep", 7)),
+        ("main.ml", 12, "Sub", "deep", None),
+    ]
+
+
+def test_ocaml_open_missing_value_falls_back_but_binding_blocks(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "let f x = x\n"
+                "module Older = struct let g x = x end\n"
+                "module Empty = struct let other x = x end\n"
+                "open Older\nopen Empty\n"
+                "let use_f x = f x\nlet use_g x = g x\n"
+                "module Block = struct let f = 1 end\nopen Block\n"
+                "let blocked x = f x\n"
+                "module Unknown = Other.Module\nopen Unknown\n"
+                "let unknown x = g x\n"
+            )
+        },
+    )
+    assert resolved == [
+        ("main.ml", 6, "", "f", ("main.ml", "f", 1)),
+        ("main.ml", 7, "", "g", ("main.ml", "Older.g", 2)),
+        ("main.ml", 10, "", "f", None),
+        ("main.ml", 13, "", "g", None),
+    ]
+
+
 def test_ocaml_resolves_bindings_in_source_order(tmp_path: Path) -> None:
     parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
     files = {

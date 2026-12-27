@@ -407,6 +407,20 @@ class _Extractor:
         def visit(node: Node, scope: Node, parent: str, exportable: bool) -> None:
             if node.type in {"compilation_unit", "structure"}:
                 scope = node
+            if node.type == "external" and node.parent == scope:
+                name = next((c for c in node.named_children if c.type == "value_name"), None)
+                if name is not None:
+                    bindings.append(
+                        OcamlBinding(
+                            "function" if exportable else "local_value",
+                            self._text(name),
+                            parent,
+                            scope.start_byte,
+                            scope.end_byte,
+                            node.end_byte,
+                            node.start_point[0] + 1,
+                        )
+                    )
             if node.type == "value_definition" and node.parent == scope:
                 recursive = any(c.type == "rec" for c in node.children)
                 for binding in node.named_children:
@@ -438,6 +452,18 @@ class _Extractor:
                 name = next((c for c in node.named_children if c.type == "module_name"), None)
                 if name is not None:
                     body = node.child_by_field_name("body")
+                    if any(c.type == "rec" for c in node.parent.children):
+                        bindings.append(
+                            OcamlBinding(
+                                "recursive_module",
+                                self._text(name),
+                                parent,
+                                node.parent.start_byte,
+                                node.parent.end_byte,
+                                node.parent.start_byte,
+                                node.start_point[0] + 1,
+                            )
+                        )
                     bindings.append(
                         OcamlBinding(
                             "module" if body is not None and body.type == "structure" else "alias",

@@ -740,7 +740,7 @@ class SymbolTable:
     def _ocaml_ordered_resolve(self, ref: RefRow) -> DefRow | None:
         name = ref.qualifier.split(".")[0] if ref.qualifier else ref.name
         candidates = self._ocaml_events_by_name.get((ref.file, name), [])
-        opens = self._ocaml_opens.get(ref.file, ()) if not ref.qualifier else ()
+        opens = self._ocaml_opens.get(ref.file, ())
         events = [
             e
             for e in heapq.merge(
@@ -752,12 +752,12 @@ class SymbolTable:
         inside = around.qualified_name if around else ""
         here = _ocaml_path(ref.file, inside)
 
-        def exported(path: str) -> tuple[bool, DefRow | None]:
+        def exported(path: str, member: str = ref.name) -> tuple[bool, DefRow | None]:
             parts = [normalise(p) for p in path.split(".") if p]
             places: list[list[str | None]] = [[*here[:n]] for n in range(len(here), 0, -1)]
             places.append([None])
             for place in places:
-                found = self._ocaml_exports.get((*place, *parts, ref.name), [])
+                found = self._ocaml_exports.get((*place, *parts, member), [])
                 if not found:
                     continue
                 files = {f for f, _ in found}
@@ -770,14 +770,25 @@ class SymbolTable:
                 return True, self._ocaml_binding_definition(file, event)
             return False, None
 
-        def local_module(path: str, position: int) -> tuple[bool, DefRow | None]:
+        def local_module(
+            path: str, position: int, member: str = ref.name, *, missing_is_absent: bool = False
+        ) -> tuple[bool, DefRow | None]:
             root = path.split(".")[0]
             modules = [
                 e
                 for e in self._ocaml_events_by_name.get((ref.file, root), ())
                 if e.kind in {"module", "alias"}
                 and e.scope_start <= position < e.scope_end
-                and e.visible_from <= position
+                and (
+                    e.visible_from <= position
+                    or any(
+                        r.kind == "recursive_module"
+                        and r.line == e.line
+                        and r.scope_end == e.visible_from
+                        and r.scope_start <= position < r.scope_end
+                        for r in self._ocaml_events_by_name.get((ref.file, root), ())
+                    )
+                )
             ]
             if not modules:
                 return False, None
@@ -795,32 +806,40 @@ class SymbolTable:
             parent = ".".join(filter(None, (event.parent, path)))
             matches = [
                 e
-                for e in self._ocaml_events_by_name.get((ref.file, ref.name), ())
+                for e in self._ocaml_events_by_name.get((ref.file, member), ())
                 if e.parent == parent
-                and e.kind in {"function", "value"}
+                and e.kind in {"function", "value", "module", "alias"}
                 and previous <= e.scope_start
                 and e.scope_end <= event.visible_from
             ]
+            if not matches:
+                return not missing_is_absent, None
             return True, self._ocaml_binding_definition(
                 ref.file, max(matches, key=lambda e: e.visible_from)
-            ) if matches else None
-
-        if ref.qualifier:
-            found, target = local_module(ref.qualifier, ref.offset)
-            if found:
-                return target
-            return exported(ref.qualifier)[1]
+            )
 
         for event in events:
-            if event.kind in {"function", "value", "local_value"} and event.name == ref.name:
+            if ref.qualifier and event.kind in {"module", "alias", "recursive_module"}:
+                return local_module(ref.qualifier, ref.offset)[1]
+            if (
+                not ref.qualifier
+                and event.kind in {"function", "value", "local_value"}
+                and event.name == ref.name
+            ):
                 return self._ocaml_binding_definition(ref.file, event)
             if event.kind == "open":
-                found, target = local_module(event.name, event.visible_from)
+                found, target = local_module(
+                    event.name, event.visible_from, name, missing_is_absent=True
+                )
                 if not found:
-                    found, target = exported(event.name)
+                    found, target = exported(event.name, name)
                 if found:
-                    return target
-        return None
+                    if not ref.qualifier:
+                        return target
+                    path = f"{event.name}.{ref.qualifier}"
+                    local, target = local_module(path, event.visible_from)
+                    return target if local else exported(path)[1]
+        return exported(ref.qualifier)[1] if ref.qualifier else None
 
     def _go_reaches(self, from_file: str, def_file: str) -> bool:
         """Whether Go code in ``from_file`` can call a method defined in ``def_file`` on some
