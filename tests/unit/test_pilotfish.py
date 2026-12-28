@@ -15,7 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".github" / "pilotfish"))
 
-from pilotfish import daily, issues, pace, pulls, releases, review  # noqa: E402
+from pilotfish import daily, follow, issues, pace, pulls, releases, review  # noqa: E402
 from pilotfish.__main__ import on_comment  # noqa: E402
 from pilotfish.config import Config, load  # noqa: E402
 from pilotfish.core import Context, parse_commands  # noqa: E402
@@ -31,6 +31,8 @@ NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 def _private_job_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the pull request check's summary out of the real CI job summary."""
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")  # and git off the network
+    monkeypatch.setattr(follow, "_MERGEABLE_SECONDS", 0)
 
 
 class FakeGitHub:
@@ -442,9 +444,9 @@ def test_the_check_labels_comments_and_fails_until_fixed() -> None:
     pr_routes(gh, [{"filename": "src/glowfin/drift/a.py", "status": "modified"}], ["ana"])
     event = {"action": "opened", "pull_request": pull(author_association="FIRST_TIME_CONTRIBUTOR")}
     assert pulls.run_check(make_ctx(gh), event) == 1
-    comments = [b["body"] for b in gh.sent("POST", f"{BASE}/issues/40/comments")]
-    assert any("Welcome, @ana" in c for c in comments)
-    assert any(pulls.PR_MARKER in c and "changelog entry" in c for c in comments)
+    [comment] = [b["body"] for b in gh.sent("POST", f"{BASE}/issues/40/comments")]
+    assert pulls.PR_MARKER in comment and "changelog entry" in comment
+    assert "Welcome to Glowfin, @ana" in comment and "AI_POLICY.md" in comment
     assert {"labels": ["size/XS"]} in gh.sent("POST", f"{BASE}/issues/40/labels")
 
 
@@ -456,6 +458,40 @@ def test_a_passing_check_still_says_to_claim_an_unassigned_issue() -> None:
     assert pulls.run_check(make_ctx(gh), {"action": "opened", "pull_request": pull()}) == 0
     [body] = [b["body"] for b in gh.sent("POST", f"{BASE}/issues/40/comments")]
     assert "in order" in body and "Note: #7 has no assignee" in body
+
+
+def checked(action: str = "opened", said: Any = (), given: Any = (), **extra: Any) -> list[str]:
+    """What the check posts on a pull request with nothing to fix, after these comments and
+    reviews (logins)."""
+    author = extra.get("user", {"login": "ana"})["login"]
+    gh = FakeGitHub()
+    pr_routes(gh, [{"filename": "changelog.d/7.fixed.md", "status": "added"}], [author])
+    roles(gh, maint="write", passerby="read")
+    gh.on("GET", f"{BASE}/pulls/40", pull(state="closed"))  # leaves the merge out of it
+    gh.on("GET", f"{BASE}/issues/40/comments", [{"user": {"login": who}} for who in said])
+    gh.on("GET", f"{BASE}/pulls/40/reviews", [{"user": {"login": who}} for who in given])
+    config = Config()
+    config.review.reviewers = ["mentor"]
+    event = {"action": action, "pull_request": pull(**extra)}
+    assert pulls.run_check(make_ctx(gh, config=config), event) == 0
+    return [b["body"] for b in gh.sent("POST", f"{BASE}/issues/40/comments")]
+
+
+def test_a_new_pull_request_hears_that_all_is_in_order_and_what_comes_next() -> None:
+    [comment] = checked()
+    assert "description and files are all in order" in comment and "start the tests" in comment
+    assert "Welcome" not in comment
+    # The labels added to a new pull request cancel the "opened" run: a later one says it all.
+    [comment] = checked("labeled", author_association="FIRST_TIME_CONTRIBUTOR")
+    assert "Welcome to Glowfin, @ana" in comment and "start the tests" in comment
+    assert "CONTRIBUTING.md" in comment and "`/help`" in comment
+
+
+def test_that_comment_is_only_posted_until_someone_has_looked() -> None:
+    assert checked(said=[BOT, "ana", "passerby"], given=["ana"])
+    assert not checked(said=["maint"]) and not checked(given=["mentor"])
+    assert not checked(user={"login": "maint", "type": "User"})  # maintainers know
+    assert not checked(state="closed")
 
 
 def test_bot_pull_requests_are_not_checked() -> None:
@@ -650,6 +686,121 @@ def test_waits_are_written_for_people(wait: timedelta, text: str) -> None:
     assert pace.wait_text(NOW, NOW + wait) == text
 
 
+OWN_WORDS = (
+    "Vendored folders were read like the project's own code, so the check was slow and named "
+    "files nobody here can change. I skip them while listing the files now, and I tried it on "
+    "two projects that have one."
+)
+
+
+class ExplainHub(PaceHub):
+    """Ana's #40 changes ``lines`` lines; #39 was opened ``before`` hours earlier than now."""
+
+    def __init__(self, lines: int = 300, before: float = 20, ai: bool = True) -> None:
+        super().__init__(n39=before, n40=1)
+        self.pr = {**pull(state="open"), "created_at": ago(1)}
+        self.pr["labels"] = [{"name": "ai-assisted"}, {"name": "size/L"}] if ai else []
+        self.said: list[dict[str, Any]] = []
+        self.on("GET", f"{BASE}/pulls/40/files", [
+            {"filename": "changelog.d/7.fixed.md", "status": "added", "additions": lines}
+        ])  # fmt: skip
+        self.on("GET", f"{BASE}/pulls/40/commits", [])
+        self.on("GET", f"{BASE}/issues/7", issue(assignees=[{"login": "ana"}]))
+        self.on("GET", f"{BASE}/issues/40/comments", lambda body, params: self.said)
+        self.on("GET", f"{BASE}/pulls/40", lambda body, params: self.pr)
+
+    def say(self, body: str, login: str = "ana") -> None:
+        self.said.append({"id": len(self.said) + 1, "user": {"login": login}, "body": body})
+
+    def check(self, action: str = "opened", label: str = "") -> bool:
+        """Whether the check asks for an explanation."""
+        self.calls.clear()
+        event = {"action": action, "pull_request": self.pr, "label": {"name": label}}
+        failed = pulls.run_check(make_ctx(self), event) == 1
+        asked = "in your own words" in "".join(
+            b["body"] for b in self.sent("POST", f"{BASE}/issues/40/comments")
+        )
+        assert failed == asked
+        return failed
+
+    def labelled(self) -> bool:
+        return {"labels": ["needs-info"]} in self.sent("POST", f"{BASE}/issues/40/labels")
+
+
+def test_big_ai_assisted_pull_requests_in_a_row_are_explained_in_a_comment() -> None:
+    gh = ExplainHub()
+    assert gh.check() and gh.labelled()
+    [question] = [b["body"] for b in gh.sent("POST", f"{BASE}/issues/40/comments")]
+    assert "This is a big change" in question and "in your next comment" in question
+    assert "without AI" in question
+    gh.say(question, login=BOT)
+    gh.pr["labels"].append({"name": "needs-info"})
+
+    gh.calls.clear()  # their answer takes the label off, which runs the check again
+    answer = comment_event(OWN_WORDS, pull_request={}, labels=[{"name": "needs-info"}])
+    answer["issue"].update(number=40, user={"login": "ana"})
+    on_comment(make_ctx(gh), answer)
+    assert [c[:2] for c in gh.calls] == [("DELETE", f"{BASE}/issues/40/labels/needs-info")]
+    gh.say(OWN_WORDS)
+    gh.pr["labels"].pop()
+    assert not gh.check("unlabeled", "needs-info") and not gh.labelled()
+
+
+def test_a_short_answer_is_asked_for_more() -> None:
+    gh = ExplainHub()
+    gh.say("It fixes the bug, please review")
+    assert gh.check("unlabeled", "needs-info") and gh.labelled()
+    replies = [b["body"] for b in gh.sent("POST", f"{BASE}/issues/40/comments")]
+    assert any(r.startswith("Thanks, @ana! Can you tell us a little more?") for r in replies)
+    assert gh.check("synchronize")  # another push: the question stays, without a new reply
+    replies = [b["body"] for b in gh.sent("POST", f"{BASE}/issues/40/comments")]
+    assert not any("a little more" in r for r in replies)
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "\n".join(f"> {line}" for line in [OWN_WORDS] * 2) + "\nOk!",
+        f"```\n{OWN_WORDS}\n```\nDone",
+        f"<!-- {OWN_WORDS} -->",
+        "/assign " + OWN_WORDS,
+        "https://example.com/" + "a-b-" * 40,
+    ],
+    ids=["a quote", "code", "hidden", "a command", "a link"],
+)
+def test_what_is_not_an_explanation(comment: str) -> None:
+    gh = ExplainHub()
+    gh.say(comment)
+    gh.say(OWN_WORDS, login="bo")
+    assert gh.check()
+
+
+def test_who_is_not_asked_to_explain() -> None:
+    assert not ExplainHub(before=25.5).check()  # the only one that day
+    assert not ExplainHub(before=0.5).check()  # the first of two
+    assert not ExplainHub(lines=199).check()
+    assert not ExplainHub(ai=False).check()
+    gh = ExplainHub()
+    del gh.threads[39]["pull_request"]  # an issue
+    assert not gh.check()
+    gh = ExplainHub()
+    roles(gh, ana="write")
+    assert not gh.check()
+
+
+def test_a_review_does_away_with_the_question() -> None:
+    gh = ExplainHub()
+    roles(gh, mia="maintain")
+    gh.on("GET", f"{BASE}/pulls/40/reviews", [{"user": {"login": "ana"}}, {"user": None}])
+    assert gh.check()  # the author's own replies count as reviews on GitHub
+    gh.on("GET", f"{BASE}/pulls/40/reviews", [{"user": {"login": "mia"}}])
+    gh.pr["labels"].append({"name": "needs-info"})
+    label = f"{BASE}/issues/40/labels/needs-info"
+    assert not gh.check("synchronize") and not gh.sent("DELETE", label)  # someone else's label
+    gh.say(pulls._EXPLAIN, login=BOT)
+    assert not gh.check("synchronize") and gh.sent("DELETE", label) == [None]
+
+
 def test_retest_reruns_the_latest_failed_run_of_each_workflow() -> None:
     gh = FakeGitHub()
     gh.on("GET", f"{BASE}/pulls/40", pull())
@@ -670,6 +821,9 @@ def test_retest_reruns_the_latest_failed_run_of_each_workflow() -> None:
         f"{BASE}/actions/runs/3/rerun-failed-jobs"
     ]
     assert not pulls.retest(make_ctx(gh), issue(40, pull_request={}), "stranger", "").ok
+    config = Config()
+    config.review.reviewers = ["mentor"]
+    assert pulls.retest(make_ctx(gh, config=config), issue(40, pull_request={}), "mentor", "").ok
 
 
 def test_test_runs_ci_held_for_an_outside_contributor() -> None:
@@ -695,11 +849,61 @@ def test_test_runs_ci_held_for_an_outside_contributor() -> None:
     assert parse_commands("/ok-to-test")[0].name == "test"
 
 
+def held(name: str, number: int) -> dict[str, Any]:
+    return {"id": number, "name": name, "event": "pull_request", "status": "completed",
+            "conclusion": "action_required"}  # fmt: skip
+
+
+def test_reviewers_start_the_tests_too() -> None:
+    gh = FakeGitHub()
+    gh.on("GET", f"{BASE}/pulls/40", pull(state="open"))
+    roles(gh, mentor="triage", labeller="triage")
+    gh.on("GET", f"{BASE}/actions/runs", {"workflow_runs": [held("CI", 5)]})
+    config = Config()
+    config.review.reviewers = ["mentor"]
+    ctx, thread = make_ctx(gh, config=config), issue(40, pull_request={})
+    assert not pulls.test(ctx, thread, "labeller", "").ok  # triage is for issues, not code
+    assert pulls.test(ctx, thread, "mentor", "").ok
+    assert [c[1] for c in gh.calls if c[0] == "POST"] == [f"{BASE}/actions/runs/5/approve"]
+
+
+def test_test_says_when_github_shows_no_run_of_a_workflow() -> None:
+    gh = FakeGitHub()
+    gh.on("GET", f"{BASE}/pulls/40", pull(state="open"))
+    roles(gh, maint="write")
+    config = Config()
+    config.review.workflows = ["CI"]
+    ctx, thread = make_ctx(gh, config=config), issue(40, pull_request={})
+    gh.on("GET", f"{BASE}/actions/runs", {"workflow_runs": [held("Dependencies", 6)]})
+    outcome = pulls.test(ctx, thread, "maint", "")
+    assert not outcome.ok and "doesn't show a run of `CI`" in outcome.message
+    assert "close and reopen" in outcome.message
+    assert [c[1] for c in gh.calls if c[0] == "POST"] == [f"{BASE}/actions/runs/6/approve"]
+    runs = [held("Dependencies", 6), held("CI", 5)]
+    gh.on("GET", f"{BASE}/actions/runs", {"workflow_runs": runs})
+    assert "Running `CI`, `Dependencies`" in pulls.test(ctx, thread, "maint", "").message
+    gh.on("GET", f"{BASE}/actions/runs", {"workflow_runs": []})
+    assert "try again in a minute" in pulls.test(ctx, thread, "maint", "").message
+    gh.on("GET", f"{BASE}/pulls/40", pull(state="open", mergeable=False))
+    outcome = pulls.test(ctx, thread, "maint", "")
+    assert not outcome.ok and "conflicts with `main`" in outcome.message
+
+
+def test_the_workflows_that_test_expects_exist() -> None:
+    files = (ROOT / ".github" / "workflows").glob("*.yml")
+    names = {
+        path.read_text(encoding="utf-8").split("name: ", 1)[1].split("\n")[0] for path in files
+    }
+    expected = load(ROOT / ".github" / "pilotfish.toml").review.workflows
+    assert expected and set(expected) <= names
+
+
 def test_held_ci_blocks_the_merge_and_says_to_test() -> None:
     gh = ReviewHub()
     gh.runs.append({"id": 7, "name": "Python tests (ubuntu-latest, py3.12)",
                     "status": "completed", "conclusion": "action_required"})  # fmt: skip
     config = Config()
+    config.review.lgtms = 1
     config.review.required_checks = ["Python tests (ubuntu-latest, py3.12)"]
     review.lgtm(make_ctx(gh, config=config), PR_THREAD, "other", "")
     outcome = review.approve(make_ctx(gh, config=config), PR_THREAD, "maint", "")
@@ -1184,6 +1388,11 @@ class ReviewHub(FakeGitHub):
             {"id": 2, "name": "Python lint (ruff + mypy)", "status": "completed",
              "conclusion": "success"},
         ]  # fmt: skip
+        self.on("GET", f"{BASE}/pulls/40/commits", [])
+        self.on("GET", f"{BASE}/actions/runs", {"workflow_runs": []})
+        self.on("GET", f"{BASE}/issues/40/timeline", [])
+        self.on("GET", f"{BASE}/pulls/40/reviews", lambda body, params: self.reviews)
+        self.reviews: list[dict[str, Any]] = []
         roles(self, maint="admin", other="write", ana="read")
 
     def request(self, method: str, path: str, body: Any = None, params: Any = None) -> Any:
@@ -1216,6 +1425,17 @@ class ReviewHub(FakeGitHub):
         data = self.request("GET", path, params=params or None) or []
         return list(data.get(key, []) if isinstance(data, dict) else data)
 
+    def review(self, login: str, state: str) -> None:
+        """A review in GitHub's own form, which can be dismissed."""
+        given = {"id": len(self.reviews) + 1, "user": {"login": login}, "state": state}
+        self.reviews.append(given)
+
+        def dismiss(body: Any, params: Any) -> dict[str, Any]:
+            given["state"] = "DISMISSED"
+            return {}
+
+        self.on("PUT", f"{BASE}/pulls/40/reviews/{given['id']}/dismissals", dismiss)
+
     def merged(self) -> list[Any]:
         return self.sent("PUT", f"{BASE}/pulls/40/merge")
 
@@ -1225,6 +1445,7 @@ class ReviewHub(FakeGitHub):
 
 REVIEW_CONFIG = Config()
 REVIEW_CONFIG.review.required_checks = ["pull request", "Python lint (ruff + mypy)"]
+REVIEW_CONFIG.review.lgtms = 1  # the tests for two set it themselves
 PR_THREAD = issue(40, pull_request={})
 
 
@@ -1326,12 +1547,48 @@ def test_a_required_check_that_never_ran_blocks_the_merge() -> None:
     assert "haven't run yet: `Python lint (ruff + mypy)`" in outcome.message
 
 
+def test_an_lgtm_takes_back_your_own_request_for_changes() -> None:
+    gh = ReviewHub()
+    roles(gh, Other="write")
+    gh.review("maint", "CHANGES_REQUESTED")
+    gh.review("Other", "CHANGES_REQUESTED")
+    gh.review("maint", "COMMENTED")  # a plain comment doesn't take it back
+    review.approve(rctx(gh), PR_THREAD, "maint", "")
+    said = review.lgtm(rctx(gh), PR_THREAD, "maint", "").message
+    assert [given["state"] for given in gh.reviews] == [
+        "DISMISSED", "CHANGES_REQUESTED", "COMMENTED"
+    ]  # fmt: skip
+    assert "changes requested by `Other` (their own `/lgtm`" in said and gh.merged() == []
+    assert review.lgtm(rctx(gh), PR_THREAD, "other", "").message == "Merged."
+
+    gh = ReviewHub()
+    gh.review("maint", "CHANGES_REQUESTED")
+    assert review.merge(rctx(gh), PR_THREAD, "maint", "").message == "Merged."
+
+
+def test_only_a_maintainers_newest_review_blocks_the_merge() -> None:
+    gh = ReviewHub()
+    gh.review("other", "CHANGES_REQUESTED")
+    gh.review("other", "APPROVED")
+    gh.review("passerby", "CHANGES_REQUESTED")  # GitHub doesn't block on theirs either
+    assert review.merge(rctx(gh), PR_THREAD, "maint", "").message == "Merged."
+    assert [given["state"] for given in gh.reviews][0] == "CHANGES_REQUESTED"
+
+
+def test_a_review_that_cannot_be_dismissed_is_still_listed() -> None:
+    gh = ReviewHub()
+    gh.review("maint", "CHANGES_REQUESTED")
+    gh.on("PUT", f"{BASE}/pulls/40/reviews/1/dismissals", GitHubError(403, "Forbidden"))
+    said = review.merge(rctx(gh), PR_THREAD, "maint", "").message
+    assert "changes requested by `maint`" in said and gh.merged() == []
+
+
 def test_new_commits_need_a_new_lgtm() -> None:
     gh = ReviewHub()
     review.lgtm(rctx(gh), PR_THREAD, "other", "")
     gh.pr["head"]["sha"] = "head2"
     review.on_push(rctx(gh), gh.pr)
-    assert review.load(rctx(gh), 40).lgtm is None
+    assert review.load(rctx(gh), 40).lgtms == []
     assert "needs a new one" in gh.thread[0]["body"]
     outcome = review.approve(rctx(gh), PR_THREAD, "maint", "")
     assert outcome.message == "" and gh.merged() == []
@@ -1379,3 +1636,98 @@ def test_ci_finishing_merges_reviewed_pull_requests_from_forks() -> None:
     assert numbers == [40]
     review.merge_ready(rctx(gh), numbers)
     assert len(gh.merged()) == 1
+
+
+def two(gh: ReviewHub) -> Context:
+    config = copy.deepcopy(REVIEW_CONFIG)
+    config.review.lgtms = 2
+    config.review.reviewers = ["mentor"]
+    return make_ctx(gh, config=config)
+
+
+def test_the_repository_asks_for_two_lgtms() -> None:
+    rules = load(ROOT / ".github" / "pilotfish.toml").review
+    assert (rules.lgtms, rules.lgtms_for_maintainers) == (2, 1)
+
+
+def test_a_contributors_pull_request_needs_lgtm_from_two_people() -> None:
+    gh = ReviewHub()
+    roles(gh, Other="write")
+    review.approve(two(gh), PR_THREAD, "maint", "")
+    assert gh.status()["description"] == "Waiting for /lgtm (0 of 2)"
+    review.lgtm(two(gh), PR_THREAD, "other", "")
+    assert review.lgtm(two(gh), PR_THREAD, "Other", "").message == ""  # the same person again
+    assert gh.status()["description"] == "Waiting for /lgtm (1 of 2)"
+    assert "| LGTM (1 of 2) | `Other` at head1 |" in gh.thread[0]["body"]
+    assert "from 2 people other than the author" in gh.thread[0]["body"]
+    assert {"labels": ["lgtm"]} not in gh.sent("POST", f"{BASE}/issues/40/labels")
+    assert "`/lgtm` from 1 more, besides `Other`" in review.try_merge(two(gh), 40)
+    assert gh.merged() == []
+    assert review.lgtm(two(gh), PR_THREAD, "mentor", "").message == "Merged."
+    assert {"labels": ["lgtm"]} in gh.sent("POST", f"{BASE}/issues/40/labels")
+
+
+def test_merge_gives_one_of_the_two_lgtms() -> None:
+    gh = ReviewHub()
+    said = review.merge(two(gh), PR_THREAD, "maint", "").message
+    assert "`/lgtm` from 1 more, besides `maint`" in said and gh.merged() == []
+    assert review.merge(two(gh), PR_THREAD, "other", "").message == "Merged."
+
+
+@pytest.mark.parametrize("author", ["maint", BOT, "dependabot[bot]"])
+def test_maintainers_and_project_bots_need_one_lgtm(author: str) -> None:
+    gh = ReviewHub(author=author)
+    review.approve(two(gh), PR_THREAD, "maint", "")
+    assert gh.status()["description"] == "Waiting for /lgtm"
+    assert review.lgtm(two(gh), PR_THREAD, "other", "").message == "Merged."
+
+
+def test_a_coding_agents_pull_request_needs_two() -> None:
+    gh = ReviewHub(author="copilot-swe-agent[bot]")
+    review.merge(two(gh), PR_THREAD, "maint", "")
+    assert gh.status()["description"] == "Waiting for /lgtm (1 of 2)" and gh.merged() == []
+
+
+def test_new_commits_clear_both_lgtms() -> None:
+    gh = ReviewHub()
+    review.lgtm(two(gh), PR_THREAD, "other", "")
+    review.lgtm(two(gh), PR_THREAD, "mentor", "")
+    gh.pr["head"]["sha"] = "head2"
+    review.lgtm(two(gh), PR_THREAD, "mentor", "")  # before the check has seen the push
+    assert [m.by for m in review.load(two(gh), 40).reviewed("head2")] == ["mentor"]
+    assert "from 1 more, besides `mentor`" in review.try_merge(two(gh), 40)
+    review.on_push(two(gh), gh.pr)
+    assert [m.by for m in review.load(two(gh), 40).lgtms] == ["mentor"]
+    assert gh.status()["description"] == "Waiting for /lgtm (1 of 2) and /approve"
+
+
+def test_people_cancel_their_own_lgtm_and_maintainers_any() -> None:
+    gh = ReviewHub()
+    for person in ("other", "mentor"):
+        review.lgtm(two(gh), PR_THREAD, person, "")
+    refused = review.lgtm(two(gh), PR_THREAD, "ana", "cancel")
+    assert not refused.ok and "`other`, `mentor`" in refused.message
+    assert review.lgtm(two(gh), PR_THREAD, "mentor", "cancel").ok
+    assert [m.by for m in review.load(two(gh), 40).lgtms] == ["other"]
+    assert review.lgtm(two(gh), PR_THREAD, "maint", "cancel").ok
+    assert not review.lgtm(two(gh), PR_THREAD, "maint", "cancel").ok  # none left
+
+
+def test_a_review_recorded_before_two_were_needed_still_counts() -> None:
+    gh = ReviewHub()
+    old = '<!-- pilotfish:review-state {"lgtm":{"by":"other","sha":"head1"},"approved":{"by":"maint","sha":""},"hold":null} -->'
+    gh.thread.append({"id": 1, "user": {"login": BOT}, "body": f"{review.REVIEW_MARKER}\n{old}"})
+    assert "from 1 more, besides `other`" in review.try_merge(two(gh), 40)
+    assert review.try_merge(rctx(gh), 40) == "Merged."
+
+
+def test_ai_tools_are_left_out_of_the_merged_commit() -> None:
+    gh = ReviewHub()
+    message = "fix: skip vendored folders\n\nThey are huge.\n\nAssisted-by: Codex (GPT-5)"
+    gh.on("GET", f"{BASE}/pulls/40/commits", [
+        {"author": {"login": "ana"}, "commit": {"message": message, "author": {}}}
+    ])  # fmt: skip
+    review.lgtm(rctx(gh), PR_THREAD, "other", "")
+    review.approve(rctx(gh), PR_THREAD, "maint", "")
+    [merged] = gh.merged()
+    assert merged["commit_message"] == "They are huge."
