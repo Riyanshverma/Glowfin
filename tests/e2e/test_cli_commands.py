@@ -195,6 +195,7 @@ def test_remove_prefers_a_name_to_a_subfolder(collision: tuple[Any, str, str]) -
     state, demo_id, web_id = collision
     state.metadata.create_conversation("web-chat", web_id, "About web")
     state.metadata.save_drift_report(web_id, {"counts": {}})
+    assert repo_dir(state.data_dir, demo_id).exists()
     assert repo_dir(state.data_dir, web_id).exists()
     result = run("remove", "web", "--yes")
     assert result.exit_code == 0, result.output
@@ -203,6 +204,7 @@ def test_remove_prefers_a_name_to_a_subfolder(collision: tuple[Any, str, str]) -
     assert not state.metadata.list_conversations(web_id)
     assert state.metadata.latest_drift_report(web_id) is None
     assert state.metadata.get_repo(demo_id) is not None
+    assert repo_dir(state.data_dir, demo_id).exists()
     assert len(state.metadata.list_conversations(demo_id)) == 1
     assert state.metadata.latest_drift_report(demo_id) is not None
 
