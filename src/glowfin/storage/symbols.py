@@ -346,9 +346,11 @@ class SymbolTable:
         self._ocaml_event_defs: dict[tuple[str, OcamlBinding], DefRow] = {}
         self._ocaml_final: dict[tuple[str, str, str], OcamlBinding] = {}
         ocaml_defs: dict[tuple[str, str, str], list[DefRow]] = defaultdict(list)
+        ocaml_local_defs: dict[tuple[str, str], list[DefRow]] = defaultdict(list)
         for d in defs:
             if d.kind == "function" and _language_family(d.file) == "ocaml":
                 ocaml_defs[(d.file, d.parent, d.name)].append(d)
+                ocaml_local_defs[(d.file, d.name)].append(d)
         for file, events in self._ocaml_bindings.items():
             for event in events:
                 if event.kind == "open":
@@ -363,6 +365,15 @@ class SymbolTable:
                     ]
                     if found:
                         self._ocaml_event_defs[(file, event)] = max(found, key=lambda d: d.start)
+                elif event.kind == "local_function":
+                    found = [
+                        d
+                        for d in ocaml_local_defs.get((file, event.name), ())
+                        if d.parent.rpartition(".")[2] == event.parent.rpartition(".")[2]
+                        and d.start <= event.line <= d.end
+                    ]
+                    if len(found) == 1:
+                        self._ocaml_event_defs[(file, event)] = found[0]
         for file, events in self._ocaml_bindings.items():
             for event in events:
                 if event.kind not in {"function", "value", "module", "alias"}:
@@ -796,29 +807,43 @@ class SymbolTable:
             if event.kind in {"alias", "local_alias"}:
                 _, target = exported(path, member)
                 return True, target
-            previous = max(
-                (
-                    e.visible_from
-                    for e in modules[1:]
-                    if e.parent == event.parent and e.scope_start == event.scope_start
-                ),
-                default=0,
-            )
-            parent = ".".join(filter(None, (event.parent, path)))
-            matches = [
-                e
-                for e in self._ocaml_events_by_name.get((ref.file, member), ())
-                if e.parent == parent
-                and e.kind
-                in {"function", "value", "module", "alias", "local_module", "local_alias"}
-                and previous <= e.scope_start
-                and e.scope_end <= event.visible_from
-            ]
-            if not matches:
-                return not missing_is_absent, None
-            return True, self._ocaml_binding_definition(
-                ref.file, max(matches, key=lambda e: e.visible_from)
-            )
+            parts = (*path.split(".")[1:], member)
+            for i, part in enumerate(parts):
+                bodies = [
+                    e
+                    for e in self._ocaml_events_by_name.get((ref.file, event.name), ())
+                    if e.kind == "module_body"
+                    and e.parent == event.parent
+                    and e.visible_from == event.visible_from
+                ]
+                if len(bodies) != 1:
+                    return True, None
+                body = bodies[0]
+                parent = ".".join(filter(None, (event.parent, event.name)))
+                matches = [
+                    e
+                    for e in self._ocaml_events_by_name.get((ref.file, part), ())
+                    if e.parent == parent
+                    and e.kind
+                    in {
+                        "function",
+                        "local_function",
+                        "value",
+                        "local_value",
+                        "module",
+                        "alias",
+                        "local_module",
+                        "local_alias",
+                    }
+                    and e.scope_start == body.scope_start
+                    and e.scope_end == body.scope_end
+                ]
+                if not matches:
+                    return not missing_is_absent, None
+                event = max(matches, key=lambda e: e.visible_from)
+                if i < len(parts) - 1 and event.kind not in {"module", "local_module"}:
+                    return True, None
+            return True, self._ocaml_binding_definition(ref.file, event)
 
         for event in events:
             if ref.qualifier and event.kind in {
@@ -831,7 +856,7 @@ class SymbolTable:
                 return local_module(ref.qualifier, ref.offset)[1]
             if (
                 not ref.qualifier
-                and event.kind in {"function", "value", "local_value"}
+                and event.kind in {"function", "local_function", "value", "local_value"}
                 and event.name == ref.name
             ):
                 return self._ocaml_binding_definition(ref.file, event)

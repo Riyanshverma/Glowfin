@@ -422,7 +422,7 @@ class _Extractor:
                 if name is not None:
                     bindings.append(
                         OcamlBinding(
-                            "function" if exportable else "local_value",
+                            "function" if exportable else "local_function",
                             self._text(name),
                             parent,
                             scope.start_byte,
@@ -443,9 +443,9 @@ class _Extractor:
                     for bound_name in _ocaml_names(pattern):
                         bindings.append(
                             OcamlBinding(
-                                ("function" if function else "value")
-                                if exportable
-                                else "local_value",
+                                ("function" if exportable else "local_function")
+                                if function
+                                else ("value" if exportable else "local_value"),
                                 self._text(bound_name),
                                 parent,
                                 scope.start_byte,
@@ -454,10 +454,16 @@ class _Extractor:
                                 binding.start_point[0] + 1,
                             )
                         )
+            local_let = (
+                node.type == "module_binding"
+                and node.parent is not None
+                and node.parent.parent is not None
+                and node.parent.parent.type == "let_expression"
+            )
             if (
                 node.type == "module_binding"
                 and node.parent is not None
-                and node.parent.parent == scope
+                and (node.parent.parent == scope or local_let)
             ):
                 name = next((c for c in node.named_children if c.type == "module_name"), None)
                 if name is not None:
@@ -475,21 +481,34 @@ class _Extractor:
                             )
                         )
                     kind = "module" if body is not None and body.type == "structure" else "alias"
+                    module_scope = (node.parent.parent or scope) if local_let else scope
                     bindings.append(
                         OcamlBinding(
-                            kind if exportable else f"local_{kind}",
+                            kind if exportable and not local_let else f"local_{kind}",
                             self._text(name),
                             parent,
-                            scope.start_byte,
-                            scope.end_byte,
+                            module_scope.start_byte,
+                            module_scope.end_byte,
                             node.parent.end_byte,
                             node.start_point[0] + 1,
                         )
                     )
+                    if body is not None and body.type == "structure":
+                        bindings.append(
+                            OcamlBinding(
+                                "module_body",
+                                self._text(name),
+                                parent,
+                                body.start_byte,
+                                body.end_byte,
+                                node.parent.end_byte,
+                                node.start_point[0] + 1,
+                            )
+                        )
             if node.type in {"open_module", "include_module", "local_open_expression"}:
                 module = next((c for c in node.named_children if c.type == "module_path"), None)
                 if module is not None and not self._ocaml_local(
-                    node, self._text(module).split(".")[0]
+                    node, self._text(module).split(".")[0], allow_local_module=True
                 ):
                     container = (
                         node if node.type == "local_open_expression" else node.parent or scope
@@ -1052,7 +1071,9 @@ class _Extractor:
                 qualifier = "self"
         else:
             qualifier, _, name = self._text(callee).rpartition(".")
-            if self._ocaml_local(node, qualifier.split(".")[0] or name):
+            if self._ocaml_local(
+                node, qualifier.split(".")[0] or name, allow_local_module=bool(qualifier)
+            ):
                 return  # a parameter or a local name, so not a definition the table knows
         self.references.append(
             Reference(name, qualifier[:80], callee.start_point[0] + 1, callee.start_byte)
@@ -1065,7 +1086,7 @@ class _Extractor:
             scope = scope.parent
         return self._text(scope.child_by_field_name("self")) if scope is not None else ""
 
-    def _ocaml_local(self, node: Node, name: str) -> bool:
+    def _ocaml_local(self, node: Node, name: str, *, allow_local_module: bool = False) -> bool:
         """Whether a parameter, a functor's parameter, a ``match`` case or a ``let ... in`` around
         ``node`` binds ``name``."""
         inner, scope = node, node.parent
@@ -1085,6 +1106,14 @@ class _Extractor:
                 let = scope.named_children[0]
                 # `let f = f x in`: the second `f` is the one outside, unless it's `let rec`.
                 if let != inner or any(c.type == "rec" for c in let.children):
+                    if allow_local_module and any(
+                        b.type == "module_binding"
+                        and any(name == self._text(n) for n in _ocaml_names(b))
+                        and (body := b.child_by_field_name("body")) is not None
+                        and body.type == "structure"
+                        for b in let.named_children
+                    ):
+                        return False
                     binders = [
                         b if b.type == "module_binding" else b.child_by_field_name("pattern")
                         for b in let.named_children
@@ -1168,7 +1197,9 @@ class _Extractor:
         elif self.language == "ocaml":  # `open` or `include Foo`, `let open Foo in`, `Foo.(...)`
             opened = next((c for c in node.named_children if c.type == "module_path"), None)
             module = self._text(opened)
-            if module and not self._ocaml_local(node, module.split(".")[0]):
+            if module and not self._ocaml_local(
+                node, module.split(".")[0], allow_local_module=True
+            ):
                 # In effect from here to the end of what holds it, so the lines are kept.
                 scope = node if node.type == "local_open_expression" else node.parent or node
                 start, end = node.start_point[0] + 1, scope.end_point[0] + 1

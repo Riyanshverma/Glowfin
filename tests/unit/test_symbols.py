@@ -884,6 +884,178 @@ def test_ocaml_local_modules_are_not_exported(tmp_path: Path) -> None:
     assert calls["client"] == []
 
 
+def test_ocaml_let_module_functions_resolve_only_in_scope(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "let test_module () =\n"
+                "  let module M = struct\n"
+                "    let hidden x = x\n"
+                "    let inner x = hidden x\n"
+                "  end in\n"
+                "  M.inner 1\n"
+                "let outside x = M.inner x\n"
+            ),
+            "client.ml": "let outside x = Main.M.inner x\n",
+        },
+    )
+    assert resolved == [
+        ("main.ml", 4, "", "hidden", ("main.ml", "test_module.M.hidden", 3)),
+        ("main.ml", 6, "M", "inner", ("main.ml", "test_module.M.inner", 4)),
+        ("main.ml", 7, "M", "inner", None),
+        ("client.ml", 1, "Main.M", "inner", None),
+    ]
+
+
+def test_ocaml_let_module_order_shadowing_and_recursion(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "let run x = x\n"
+                "let f () =\n"
+                "  let module M = struct\n"
+                "    let before x = run x\n"
+                "    let run x = x\n"
+                "    let after x = run x\n"
+                "    let rec loop x = loop x\n"
+                "    let run = 1\n"
+                "    let blocked x = run x\n"
+                "    module N = struct let nested x = x end\n"
+                "    let call x = N.nested x\n"
+                "  end in\n"
+                "  let module M = struct let run x = x end in\n"
+                "  M.run 1\n"
+            ),
+        },
+    )
+    assert resolved == [
+        ("main.ml", 4, "", "run", ("main.ml", "run", 1)),
+        ("main.ml", 6, "", "run", ("main.ml", "f.M.run", 5)),
+        ("main.ml", 7, "", "loop", ("main.ml", "f.M.loop", 7)),
+        ("main.ml", 9, "", "run", None),
+        ("main.ml", 11, "N", "nested", ("main.ml", "f.M.N.nested", 10)),
+        ("main.ml", 14, "M", "run", ("main.ml", "f.M.run", 13)),
+    ]
+
+
+def test_ocaml_local_module_shadows_parameter_without_exporting(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "module F (M : S) = struct\n"
+                "  let unknown x = M.run x\n"
+                "  let local x = let module M = struct let run x = x end in M.run x\n"
+                "  let alias x = let module M = Other in M.run x\n"
+                "end\n"
+            ),
+            "client.ml": "let outside x = Main.F.M.run x\n",
+        },
+    )
+    assert resolved == [
+        ("main.ml", 3, "M", "run", ("main.ml", "F.local.M.run", 3)),
+        ("client.ml", 1, "Main.F.M", "run", None),
+    ]
+
+
+def test_ocaml_open_let_modules_respects_scope(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "let f () =\n"
+                "  let module M = struct let run x = x end in\n"
+                "  let a x = let open M in run x in\n"
+                "  let module N = struct open M let call x = run x end in\n"
+                "  N.call 1\n"
+            ),
+            "client.ml": "let outside x = Main.M.run x\n",
+        },
+    )
+    assert resolved == [
+        ("main.ml", 3, "", "run", ("main.ml", "f.M.run", 2)),
+        ("main.ml", 4, "", "run", ("main.ml", "f.M.run", 2)),
+        ("main.ml", 5, "N", "call", ("main.ml", "f.N.call", 4)),
+        ("client.ml", 1, "Main.M", "run", None),
+    ]
+
+
+def test_ocaml_same_line_local_module_definitions_are_not_guessed(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "let a () = let module M = struct let run x = x end in M.run 1 "
+                "let b () = let module M = struct let run x = x end in M.run 2\n"
+            ),
+        },
+    )
+    assert resolved == [
+        ("main.ml", 1, "M", "run", None),
+        ("main.ml", 1, "M", "run", None),
+    ]
+
+
+def test_ocaml_functor_argument_functions_are_not_module_members(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "module M = struct\n"
+                "  include F (struct\n"
+                "    let rec run x = run x\n"
+                "    let call x = run x\n"
+                "  end)\n"
+                "end\n"
+                "let outside x = M.run x\n"
+            ),
+        },
+    )
+    assert resolved == [
+        ("main.ml", 3, "", "run", ("main.ml", "M.run", 3)),
+        ("main.ml", 4, "", "run", ("main.ml", "M.run", 3)),
+        ("main.ml", 7, "M", "run", None),
+    ]
+
+
+def test_ocaml_functor_argument_modules_and_values_are_private(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "main.ml": (
+                "module M = struct\n"
+                "  let run x = x\n"
+                "  include F (struct\n"
+                "    let run = 1\n"
+                "    module Hidden = struct let deep x = x end\n"
+                "  end)\n"
+                "end\n"
+                "let call x = M.run x\n"
+                "let hidden x = M.Hidden.deep x\n"
+            ),
+        },
+    )
+    assert resolved == [
+        ("main.ml", 8, "M", "run", ("main.ml", "M.run", 2)),
+        ("main.ml", 9, "M.Hidden", "deep", None),
+    ]
+
+
+def test_ocaml_old_bindings_without_module_bodies_are_conservative(tmp_path: Path) -> None:
+    parser = TreeSitterParser()
+    parsed = parser.parse_file(
+        "main.ml", "module M = struct let run x = x end\nlet f x = M.run x\n", "ocaml"
+    )
+    store = SymbolStore("old-ocaml-bindings", tmp_path)
+    store.replace_files([file_symbols(parsed, [])])
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("DELETE FROM ocaml_bindings WHERE kind = 'module_body'")
+    table = store.load()
+    assert table.resolve(table.refs[0]) is None
+
+
 def test_ocaml_nested_modules_do_not_export_shadowed_or_future_names(tmp_path: Path) -> None:
     calls = _ocaml_calls(
         tmp_path,

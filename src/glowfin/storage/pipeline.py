@@ -69,7 +69,7 @@ logger = get_logger("storage.pipeline")
 # bodies own their methods. 4: Rust `///` doc comments kept with the definition they describe,
 # definitions linked to the chunk with their code, not one with only their doc comment.
 # 5: OCaml lexical bindings and call offsets. 6: external and recursive module bindings.
-_CHUNKER_VERSION = 7  # Rebuild OCaml bindings for anonymous structures.
+_CHUNKER_VERSION = 8  # Rebuild OCaml local module bindings.
 # Chunks embedded between writes to the vector table (and progress saves).
 _VECTOR_BATCH = 256
 _FETCH_BATCH = 500

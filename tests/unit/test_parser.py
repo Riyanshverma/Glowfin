@@ -422,6 +422,20 @@ def test_ocaml_calls_to_local_names_are_left_out(
     assert ("run" in {r.name for r in parsed.references}) is called
 
 
+def test_ocaml_local_opens_keep_unknown_modules_suppressed(parser: TreeSitterParser) -> None:
+    parsed = parser.parse_file(
+        "main.ml",
+        "module F (M : S) = struct\n"
+        "  let a x = let open M in run x\n"
+        "  let b x = let module N = Other in let open N in run x\n"
+        "  let c x = let module P = struct let run x = x end in let open P in run x\n"
+        "end\n",
+        "ocaml",
+    )
+    assert [i.module for i in parsed.imports] == ["P"]
+    assert [b.name for b in parsed.ocaml_bindings if b.kind == "open"] == ["P"]
+
+
 def test_lua_definitions_and_calls(parser: TreeSitterParser) -> None:
     source = """\
 local M = {}
