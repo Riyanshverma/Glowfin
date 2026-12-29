@@ -167,9 +167,10 @@ def test_changed_chunk_settings_force_a_rebuild(
 def test_chunker_version_rebuilds_once(
     pipeline: IndexingPipeline, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(pipeline_module, "_CHUNKER_VERSION", 4)
+    version = pipeline_module._CHUNKER_VERSION
+    monkeypatch.setattr(pipeline_module, "_CHUNKER_VERSION", version - 1)
     pipeline.index(repo, name="demo")
-    monkeypatch.setattr(pipeline_module, "_CHUNKER_VERSION", 5)
+    monkeypatch.setattr(pipeline_module, "_CHUNKER_VERSION", version)
     assert pipeline.index(repo).full_rebuild
     assert not pipeline.index(repo).full_rebuild
 

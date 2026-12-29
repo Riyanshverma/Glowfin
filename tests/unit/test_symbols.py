@@ -340,6 +340,26 @@ fn local() { use crate::storage::index as local; local::build(); }
     assert refs["", "make"].chunk_id in table.callers(target.chunk_id)  # type: ignore[arg-type]
 
 
+def test_rust_destructured_binding_does_not_link_import_alias(tmp_path: Path) -> None:
+    parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
+    sources = {
+        "src/lib.rs": "use crate::a::build as make;\nfn run() { make(); let (make, _) = (|| {}, 1); make(); }\n",
+        "src/a.rs": "pub fn build() {}\n",
+    }
+    store = SymbolStore("rust", tmp_path)
+    store.replace_files(
+        [
+            file_symbols(parsed, chunker.chunk_file(parsed))
+            for path, source in sources.items()
+            for parsed in [parser.parse_file(path, source, "rust")]
+        ]
+    )
+    table = store.load()
+    refs = [r for r in table.refs if r.name == "make"]
+    assert len(refs) == 1
+    assert _resolved(table, refs[0]) == "src/a.rs:build"
+
+
 def test_rust_relative_paths_and_cache_are_per_file() -> None:
     table = SymbolTable(
         [

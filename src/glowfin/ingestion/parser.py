@@ -904,8 +904,36 @@ class _Extractor:
                 qualifier += "::"
             self.references.append(Reference(name, qualifier, node.start_point[0] + 1))
 
+    def _rust_binds(self, pattern: Node | None, name: str) -> bool:
+        if pattern is None:
+            return False
+        if pattern.type in {"identifier", "shorthand_field_identifier"}:
+            return self._text(pattern) == name
+        if pattern.type not in {
+            "tuple_pattern",
+            "tuple_struct_pattern",
+            "struct_pattern",
+            "field_pattern",
+            "slice_pattern",
+            "reference_pattern",
+            "ref_pattern",
+            "mut_pattern",
+            "captured_pattern",
+            "or_pattern",
+            "match_pattern",
+        }:
+            return False
+        excluded = [pattern.child_by_field_name(field) for field in ("type", "condition")]
+        field_name = pattern.child_by_field_name("name")
+        if field_name is not None and field_name.type != "shorthand_field_identifier":
+            excluded.append(field_name)
+        return any(
+            self._rust_binds(child, name)
+            for child in pattern.named_children
+            if child not in excluded
+        )
+
     def _rust_local(self, node: Node, name: str) -> bool:
-        # shortcut: simple parameters and let bindings only, upgrade when Rust scopes are modelled.
         inner, scope = node, node.parent
         while scope is not None:
             if scope.type == "block":
@@ -914,10 +942,35 @@ class _Extractor:
                         break
                     if child.type == "let_declaration":
                         pattern = child.child_by_field_name("pattern")
+                        if self._rust_binds(pattern, name):
+                            return True
+            if scope.type == "for_expression" and inner == scope.child_by_field_name("body"):
+                if self._rust_binds(scope.child_by_field_name("pattern"), name):
+                    return True
+            if scope.type == "match_arm":
+                pattern = scope.child_by_field_name("pattern")
+                guard = pattern.child_by_field_name("condition") if pattern is not None else None
+                value = scope.child_by_field_name("value")
+                if (guard is not None and node.start_byte >= guard.start_byte) or (
+                    value is not None and node.start_byte >= value.start_byte
+                ):
+                    if self._rust_binds(pattern, name):
+                        return True
+            if scope.type in {"if_expression", "while_expression"}:
+                condition = scope.child_by_field_name("condition")
+                body = scope.child_by_field_name(
+                    "consequence" if scope.type == "if_expression" else "body"
+                )
+                in_body = inner == body
+                if condition is not None and (inner == condition or in_body):
+                    parts = (
+                        condition.named_children if condition.type == "let_chain" else [condition]
+                    )
+                    for part in parts:
                         if (
-                            pattern is not None
-                            and pattern.type == "identifier"
-                            and self._text(pattern) == name
+                            part.type == "let_condition"
+                            and (in_body or part.end_byte <= node.start_byte)
+                            and self._rust_binds(part.child_by_field_name("pattern"), name)
                         ):
                             return True
             if scope.type in {"function_item", "closure_expression"}:
@@ -925,7 +978,7 @@ class _Extractor:
                 if parameters is not None:
                     for parameter in parameters.named_children:
                         pattern = parameter.child_by_field_name("pattern") or parameter
-                        if pattern.type == "identifier" and self._text(pattern) == name:
+                        if self._rust_binds(pattern, name):
                             return True
                 if scope.type == "function_item":
                     break

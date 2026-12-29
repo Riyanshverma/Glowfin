@@ -346,6 +346,89 @@ fn outer(make: fn()) { fn inner() { make(); } }
     ]
 
 
+def test_rust_destructured_bindings_and_control_flow_scopes(parser: TreeSitterParser) -> None:
+    source = """\
+use crate::a::build as make;
+fn parameter((make, _): (fn(), i32)) { make(); }
+fn closure() { let f = |(make, _): (fn(), i32)| make(); }
+fn local() {
+    make();
+    let (make, _) = (make(), 1);
+    make();
+}
+fn loops() {
+    for make in make() { make(); }
+    make();
+}
+fn matches(x: Option<fn()>) {
+    match x { Some(make) if make() => make(), _ => make() };
+    make();
+}
+fn conditions() {
+    if let Some(make) = make() { make(); } else { make(); }
+    while let Some(make) = make() { make(); }
+    make();
+}
+fn labels(x: Foo) {
+    match x { make { other: value } => make(), Foo { make: value } => make(), path::make => make() };
+}
+fn fields(x: Foo) {
+    let Foo { field: make, other, .. } = x;
+    make(); other();
+}
+fn chain() {
+    if let Some(make) = make() && make() { make(); } else { make(); }
+    while let Some(make) = make() && make() { make(); }
+    make();
+}
+"""
+    refs = [(r.name, r.line) for r in parser.parse_file("src/lib.rs", source, "rust").references]
+    assert refs == [
+        ("make", 5),
+        ("make", 6),
+        ("make", 10),
+        ("make", 11),
+        ("make", 14),
+        ("make", 15),
+        ("make", 18),
+        ("make", 18),
+        ("make", 19),
+        ("make", 20),
+        ("make", 23),
+        ("make", 23),
+        ("make", 23),
+        ("make", 30),
+        ("make", 30),
+        ("make", 31),
+        ("make", 32),
+    ]
+
+
+def test_rust_let_chain_bindings_are_sequential(parser: TreeSitterParser) -> None:
+    source = """\
+fn f() {
+    if let Some(make) = make() && make() && let Some(next) = next() && next() {
+        make(); next();
+    } else { make(); next(); }
+    make(); next();
+}
+"""
+    refs = [(r.name, r.line) for r in parser.parse_file("src/lib.rs", source, "rust").references]
+    assert refs == [("make", 2), ("next", 2), ("make", 4), ("next", 4), ("make", 5), ("next", 5)]
+
+
+def test_rust_captured_patterns_bind_names(parser: TreeSitterParser) -> None:
+    source = """\
+fn f(x: Option<fn()>) {
+    let make @ _ = || {};
+    make();
+    match x { other @ Some(_) => other(), _ => other() };
+}
+"""
+    refs = [(r.name, r.line) for r in parser.parse_file("src/lib.rs", source, "rust").references]
+    assert refs == [("other", 4)]
+
+
 def test_rust_impls_are_named_by_the_implementing_type(parser: TreeSitterParser) -> None:
     source = """\
 struct Printer<W> { w: W }
