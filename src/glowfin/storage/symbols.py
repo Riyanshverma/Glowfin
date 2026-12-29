@@ -208,6 +208,7 @@ class SymbolStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
             if "offset" not in {row[1] for row in conn.execute("PRAGMA table_info(refs)")}:
                 conn.execute("ALTER TABLE refs ADD COLUMN offset INTEGER NOT NULL DEFAULT -1")
 
@@ -813,21 +814,30 @@ class SymbolTable:
             places.append([None])
             for place in places:
                 found = self._ocaml_exports.get((*place, *parts, member), [])
-                if not found:
+                legacy = [
+                    d
+                    for d in self._ocaml_functions.get((*place, *parts, member), [])
+                    if d.file not in self._ocaml_bindings and d.file != ref.file
+                ]
+                if not found and not legacy:
                     continue
-                files = {f for f, _ in found}
+                files = {f for f, _ in found if f != ref.file} | {d.file for d in legacy}
+                if not files:
+                    continue
                 if len(files) != 1:
                     return True, None
                 file = next(iter(files))
-                if file == ref.file:
-                    continue
-                event = max((e for _, e in found), key=lambda e: e.visible_from)
+                if legacy:
+                    definitions = first_overloads(legacy)
+                    return True, definitions[0] if len(definitions) == 1 else None
+                event = max((e for f, e in found if f == file), key=lambda e: e.visible_from)
                 return True, self._ocaml_binding_definition(file, event)
             return False, None
 
         def local_module(
             path: str, position: int, member: str = ref.name, *, missing_is_absent: bool = False
-        ) -> tuple[bool, DefRow | None]:
+        ) -> tuple[bool, DefRow | None, bool]:
+            """Return member presence, its definition, and whether a local structure is known."""
             root = path.split(".")[0]
             modules = [
                 e
@@ -846,11 +856,11 @@ class SymbolTable:
                 )
             ]
             if not modules:
-                return False, None
+                return False, None, False
             event = modules[0]
             if event.kind in {"alias", "local_alias"}:
-                _, target = exported(path, member)
-                return True, target
+                found, target = exported(path, member)
+                return found or not missing_is_absent, target, False
             parts = (*path.split(".")[1:], member)
             for i, part in enumerate(parts):
                 bodies = [
@@ -861,7 +871,7 @@ class SymbolTable:
                     and e.visible_from == event.visible_from
                 ]
                 if len(bodies) != 1:
-                    return True, None
+                    return True, None, True
                 body = bodies[0]
                 parent = ".".join(filter(None, (event.parent, event.name)))
                 matches = [
@@ -883,11 +893,11 @@ class SymbolTable:
                     and e.scope_end == body.scope_end
                 ]
                 if not matches:
-                    return not missing_is_absent, None
+                    return not missing_is_absent, None, True
                 event = max(matches, key=lambda e: e.visible_from)
                 if i < len(parts) - 1 and event.kind not in {"module", "local_module"}:
-                    return True, None
-            return True, self._ocaml_binding_definition(ref.file, event)
+                    return True, None, True
+            return True, self._ocaml_binding_definition(ref.file, event), True
 
         for event in events:
             if ref.qualifier and event.kind in {
@@ -905,16 +915,20 @@ class SymbolTable:
             ):
                 return self._ocaml_binding_definition(ref.file, event)
             if event.kind == "open":
-                found, target = local_module(
+                found, target, known_local = local_module(
                     event.name, event.visible_from, name, missing_is_absent=True
                 )
-                if not found:
+                if not found and not known_local:
                     found, target = exported(event.name, name)
+                if not found and not known_local and ref.qualifier:
+                    found, target = exported(f"{event.name}.{ref.qualifier}")
+                    if found:
+                        return target
                 if found:
                     if not ref.qualifier:
                         return target
                     path = f"{event.name}.{ref.qualifier}"
-                    local, target = local_module(path, event.visible_from)
+                    local, target, _ = local_module(path, event.visible_from)
                     return target if local else exported(path)[1]
         return exported(ref.qualifier)[1] if ref.qualifier else None
 

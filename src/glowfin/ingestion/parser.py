@@ -410,8 +410,26 @@ class _Extractor:
             self.references,
             self.imports,
             module_names=self._module_names(root),
-            ocaml_bindings=self._ocaml_bindings(root) if self.grammar == "ocaml" else [],
+            ocaml_bindings=(
+                self._ocaml_bindings(root)
+                if self.grammar == "ocaml" and not self._ocaml_preprocessed(root)
+                else []
+            ),
         )
+
+    def _ocaml_preprocessed(self, root: Node) -> bool:
+        for match in re.finditer(
+            rb"(?m)^[ \t]*#(?:if|ifdef|ifndef|elif|else|endif)\b", self.source
+        ):
+            start = self.source.index(b"#", match.start(), match.end())
+            node = root.descendant_for_byte_range(start, start + 1)
+            while node is not None:
+                if node.type in {"comment", "string", "quoted_string"}:
+                    break
+                node = node.parent
+            else:
+                return True
+        return False
 
     def _module_names(self, root: Node) -> list[tuple[int, str]]:
         """Constants, variables and macros declared at the top level, with their lines."""

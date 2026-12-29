@@ -436,6 +436,25 @@ def test_ocaml_local_opens_keep_unknown_modules_suppressed(parser: TreeSitterPar
     assert [b.name for b in parsed.ocaml_bindings if b.kind == "open"] == ["P"]
 
 
+@pytest.mark.parametrize("path", ["a.ml", "a.cppo.ml"])
+@pytest.mark.parametrize(
+    "directive", ["if FOO", "ifdef FOO", "ifndef FOO", "elif FOO", "else", "endif"]
+)
+def test_ocaml_preprocessor_directives_disable_ordered_bindings(
+    parser: TreeSitterParser, path: str, directive: str
+) -> None:
+    parsed = parser.parse_file(path, f"#{directive}\nlet f x = x\n", "ocaml")
+    assert not parsed.ocaml_bindings
+
+
+@pytest.mark.parametrize("text", ['"\n#if FOO\n"', "{|\n#if FOO\n|}", "(*\n#if FOO\n*)"])
+def test_ocaml_directive_text_in_literals_and_comments_keeps_bindings(
+    parser: TreeSitterParser, text: str
+) -> None:
+    parsed = parser.parse_file("a.ml", f"{text}\nlet f x = x\n", "ocaml")
+    assert parsed.ocaml_bindings
+
+
 def test_lua_definitions_and_calls(parser: TreeSitterParser) -> None:
     source = """\
 local M = {}

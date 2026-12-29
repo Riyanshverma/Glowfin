@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from glowfin.explore.diagrams import find_definition
@@ -288,6 +290,57 @@ def test_ocaml_legacy_store_migrates_and_replaces_metadata(tmp_path: Path) -> No
     assert table.resolve(table.refs[0]) is None
     store.delete_files(["a.ml"])
     assert not store.load().refs
+
+
+def test_concurrent_legacy_store_migration(tmp_path: Path, monkeypatch) -> None:
+    store = SymbolStore("race", tmp_path)
+    connect = sqlite3.connect
+    with connect(store.db_path) as conn:
+        conn.execute("DROP TABLE refs")
+        conn.execute(
+            "CREATE TABLE refs (file TEXT, chunk_id TEXT, name TEXT, qualifier TEXT, line INTEGER)"
+        )
+        conn.execute("INSERT INTO refs VALUES ('a.ml', NULL, 'run', '', 2)")
+
+    first_checked, second_entered, first_committed = (threading.Event() for _ in range(3))
+    first_thread = [0]
+
+    class CoordinatedConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "BEGIN IMMEDIATE" and first_checked.is_set():
+                second_entered.set()
+            result = super().execute(sql, *args, **kwargs)
+            if sql == "PRAGMA table_info(refs)":
+                rows = result.fetchall()
+                if not first_checked.is_set():
+                    first_thread[0] = threading.get_ident()
+                    first_checked.set()
+                    assert second_entered.wait(5)
+                elif threading.get_ident() != first_thread[0]:
+                    second_entered.set()
+                    assert first_committed.wait(5)
+                return rows
+            return result
+
+        def commit(self):
+            super().commit()
+            if threading.get_ident() == first_thread[0]:
+                first_committed.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sqlite3, "connect", lambda *a, **kw: connect(*a, factory=CoordinatedConnection, **kw)
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(SymbolStore, "race", tmp_path)
+            assert first_checked.wait(5)
+            second = pool.submit(SymbolStore, "race", tmp_path)
+            first.result(timeout=10)
+            second.result(timeout=10)
+
+    with connect(store.db_path) as conn:
+        assert conn.execute("SELECT * FROM refs").fetchall() == [("a.ml", None, "run", "", 2, -1)]
+    assert len(SymbolStore("race", tmp_path).load().refs) == 1
 
 
 def test_repo_map_ranks_files_others_depend_on(tmp_path: Path) -> None:
@@ -742,8 +795,68 @@ def test_ocaml_open_missing_value_falls_back_but_binding_blocks(tmp_path: Path) 
         ("main.ml", 6, "", "f", ("main.ml", "f", 1)),
         ("main.ml", 7, "", "g", ("main.ml", "Older.g", 2)),
         ("main.ml", 10, "", "f", None),
-        ("main.ml", 13, "", "g", None),
+        ("main.ml", 13, "", "g", ("main.ml", "Older.g", 2)),
     ]
+
+
+def test_ocaml_open_wrapped_file_module_and_unknown_alias(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "cohttp_hegel/gen.ml": "let cut x = x\n",
+            "main.ml": (
+                "let save x = x\nmodule O = Codefmt\nopen O\n"
+                "let use_save x = save x\nopen Cohttp_hegel\nlet use_cut x = Gen.cut x\n"
+            ),
+        },
+    )
+    assert resolved == [
+        ("main.ml", 4, "", "save", ("main.ml", "save", 1)),
+        ("main.ml", 6, "Gen", "cut", ("cohttp_hegel/gen.ml", "cut", 1)),
+    ]
+
+
+def test_ocaml_local_open_does_not_use_same_named_wrapped_file(tmp_path: Path) -> None:
+    files = {
+        "o/gen.ml": "let cut x = x\n",
+        "gen.ml": "let cut x = x\n",
+        "main.ml": "module O = struct end\nopen O\nlet f x = Gen.cut x\n",
+    }
+    assert _ocaml_resolved(tmp_path, files) == [("main.ml", 3, "Gen", "cut", ("gen.ml", "cut", 1))]
+    del files["gen.ml"]
+    assert _ocaml_resolved(tmp_path / "without-global", files) == [
+        ("main.ml", 3, "Gen", "cut", None)
+    ]
+
+
+def test_ocaml_open_same_named_alias_can_reach_wrapped_file(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "cohttp_hegel/gen.ml": "let cut x = x\n",
+            "main.ml": "module Cohttp_hegel = Cohttp_hegel\nopen Cohttp_hegel\nlet f x = Gen.cut x\n",
+        },
+    )
+    assert resolved == [("main.ml", 3, "Gen", "cut", ("cohttp_hegel/gen.ml", "cut", 1))]
+
+
+def test_ocaml_conditional_file_uses_legacy_resolution_across_files(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "lib.ml": "#if FOO\nlet run x = x\n#endif\n",
+            "main.ml": "let use x = Lib.run x\n",
+        },
+    )
+    assert ("main.ml", 1, "Lib", "run", ("lib.ml", "run", 2)) in resolved
+
+
+def test_ocaml_conditional_file_resolves_with_legacy_order(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {"main.ml": "#if FOO\nlet use x = run x\n#endif\nlet run x = x\n"},
+    )
+    assert ("main.ml", 2, "", "run", ("main.ml", "run", 4)) in resolved
 
 
 def test_ocaml_alias_file_fallback_and_shadowing(tmp_path: Path) -> None:
