@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import glowfin.storage.pipeline as pipeline_module
 from glowfin.config import Config
 from glowfin.ingestion.embedder import CodeEmbedder
 from glowfin.ingestion.keywords import query_tokens
@@ -161,6 +162,16 @@ def test_changed_chunk_settings_force_a_rebuild(
     )
     assert resized.index(repo).full_rebuild
     assert pipeline.index(repo, full=True).full_rebuild
+
+
+def test_chunker_version_rebuilds_once(
+    pipeline: IndexingPipeline, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pipeline_module, "_CHUNKER_VERSION", 4)
+    pipeline.index(repo, name="demo")
+    monkeypatch.setattr(pipeline_module, "_CHUNKER_VERSION", 5)
+    assert pipeline.index(repo).full_rebuild
+    assert not pipeline.index(repo).full_rebuild
 
 
 def test_tests_are_searchable_by_words_but_embedded_only_when_asked(

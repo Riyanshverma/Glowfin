@@ -893,7 +893,44 @@ class _Extractor:
             return
         name, qualifier = self._callee_parts(callee, node)
         if name:
+            if (
+                self.grammar == "rust"
+                and callee.type == "identifier"
+                and self._rust_local(node, name)
+            ):
+                return
+            # Keep Rust paths distinct from object methods with the same qualifier.
+            if self.grammar == "rust" and callee.type == "scoped_identifier" and qualifier:
+                qualifier += "::"
             self.references.append(Reference(name, qualifier, node.start_point[0] + 1))
+
+    def _rust_local(self, node: Node, name: str) -> bool:
+        # shortcut: simple parameters and let bindings only, upgrade when Rust scopes are modelled.
+        inner, scope = node, node.parent
+        while scope is not None:
+            if scope.type == "block":
+                for child in scope.named_children:
+                    if child == inner:
+                        break
+                    if child.type == "let_declaration":
+                        pattern = child.child_by_field_name("pattern")
+                        if (
+                            pattern is not None
+                            and pattern.type == "identifier"
+                            and self._text(pattern) == name
+                        ):
+                            return True
+            if scope.type in {"function_item", "closure_expression"}:
+                parameters = scope.child_by_field_name("parameters")
+                if parameters is not None:
+                    for parameter in parameters.named_children:
+                        pattern = parameter.child_by_field_name("pattern") or parameter
+                        if pattern.type == "identifier" and self._text(pattern) == name:
+                            return True
+                if scope.type == "function_item":
+                    break
+            inner, scope = scope, scope.parent
+        return False
 
     def _ocaml_reference(self, node: Node) -> None:
         """``f x``, ``Foo.f x``, ``obj#f x``, ``x |> f`` and ``f @@ x``."""
@@ -994,9 +1031,36 @@ class _Extractor:
         qualifier = _WS_RE.sub("", qualifier).lstrip("$")[:80]
         return name, qualifier
 
+    def _rust_import(self, node: Node, prefix: list[str]) -> None:
+        if node.type == "scoped_use_list":
+            path = node.child_by_field_name("path")
+            items = node.child_by_field_name("list")
+            if path is not None and items is not None:
+                for item in items.named_children:
+                    self._rust_import(item, prefix + self._text(path).split("::"))
+            return
+        if node.type == "use_list":
+            for item in node.named_children:
+                self._rust_import(item, prefix)
+            return
+        alias = node.child_by_field_name("alias") if node.type == "use_as_clause" else None
+        path = node.child_by_field_name("path") if alias is not None else node
+        if path is None or path.type == "use_wildcard":
+            return
+        parts = prefix + self._text(path).split("::")
+        if parts[-1] == "self" and prefix:
+            parts.pop()
+        if len(parts) < 2 or parts[0] not in {"crate", "self", "super"}:
+            return
+        name = self._text(alias) if alias is not None else parts[-1]
+        if name != "_" and all(_IDENT_RE.fullmatch(part) for part in parts):
+            self.imports.append(Import(name, ".".join(parts[:-1]), parts[-1]))
+
     def _is_import(self, node: Node) -> bool:
         if self.grammar == "dart":
             return node.type in {"import_or_export", "part_directive"}
+        if self.grammar == "rust" and node.type == "use_declaration":
+            return True
         return node.type in {
             "import_statement",
             "import_from_statement",
@@ -1008,7 +1072,13 @@ class _Extractor:
         }
 
     def _import(self, node: Node) -> None:
-        if self.grammar == "python":
+        if self.grammar == "rust":
+            # shortcut: file-scope uses only, upgrade when imports can retain lexical scope.
+            if node.parent is not None and node.parent.type == "source_file":
+                argument = node.child_by_field_name("argument")
+                if argument is not None:
+                    self._rust_import(argument, [])
+        elif self.grammar == "python":
             self._python_import(node)
         elif self.grammar in {"javascript", "typescript", "tsx"}:
             self._js_import(node)

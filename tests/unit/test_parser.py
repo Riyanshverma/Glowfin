@@ -302,6 +302,50 @@ public enum Policy {
     assert "Policy.PLAIN" not in defs  # a plain constant isn't a definition
 
 
+def test_rust_use_imports_are_file_scoped(parser: TreeSitterParser) -> None:
+    parsed = parser.parse_file(
+        "src/lib.rs",
+        "use crate::storage::{index as idx, other::{self, build as make}};\n"
+        "use std::fs; use crate::storage::*;\n"
+        "mod nested { use crate::storage::hidden; }\n"
+        "fn f() { use crate::storage::local; }\n",
+        "rust",
+    )
+    assert {(i.name, i.module, i.original) for i in parsed.imports} == {
+        ("idx", "crate.storage", "index"),
+        ("other", "crate.storage", "other"),
+        ("make", "crate.storage.other", "build"),
+    }
+
+
+def test_rust_local_values_shadow_bare_calls(parser: TreeSitterParser) -> None:
+    parsed = parser.parse_file(
+        "src/lib.rs",
+        """\
+use crate::a::build as make;
+fn parameter(make: fn()) { make(); }
+fn local() {
+    make();
+    let make = make();
+    make();
+}
+fn closure() { let f = |make: fn()| make(); }
+fn block() {
+    { let make = || {}; make(); }
+    make();
+}
+fn outer(make: fn()) { fn inner() { make(); } }
+""",
+        "rust",
+    )
+    assert [(r.name, r.line) for r in parsed.references] == [
+        ("make", 4),
+        ("make", 5),
+        ("make", 11),
+        ("make", 13),
+    ]
+
+
 def test_rust_impls_are_named_by_the_implementing_type(parser: TreeSitterParser) -> None:
     source = """\
 struct Printer<W> { w: W }
