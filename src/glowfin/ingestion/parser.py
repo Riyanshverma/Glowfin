@@ -412,6 +412,10 @@ class _Extractor:
 
         def visit(node: Node, scope: Node, parent: str, exportable: bool) -> None:
             if node.type in {"compilation_unit", "structure"}:
+                if node.type == "structure" and (
+                    node.parent is None or node.parent.type != "module_binding"
+                ):
+                    exportable = False
                 scope = node
             if node.type == "external" and node.parent == scope:
                 name = next((c for c in node.named_children if c.type == "value_name"), None)
@@ -470,9 +474,10 @@ class _Extractor:
                                 node.start_point[0] + 1,
                             )
                         )
+                    kind = "module" if body is not None and body.type == "structure" else "alias"
                     bindings.append(
                         OcamlBinding(
-                            "module" if body is not None and body.type == "structure" else "alias",
+                            kind if exportable else f"local_{kind}",
                             self._text(name),
                             parent,
                             scope.start_byte,

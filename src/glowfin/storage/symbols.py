@@ -777,7 +777,7 @@ class SymbolTable:
             modules = [
                 e
                 for e in self._ocaml_events_by_name.get((ref.file, root), ())
-                if e.kind in {"module", "alias"}
+                if e.kind in {"module", "alias", "local_module", "local_alias"}
                 and e.scope_start <= position < e.scope_end
                 and (
                     e.visible_from <= position
@@ -793,8 +793,9 @@ class SymbolTable:
             if not modules:
                 return False, None
             event = modules[0]
-            if event.kind == "alias":
-                return True, None
+            if event.kind in {"alias", "local_alias"}:
+                _, target = exported(path, member)
+                return True, target
             previous = max(
                 (
                     e.visible_from
@@ -808,7 +809,8 @@ class SymbolTable:
                 e
                 for e in self._ocaml_events_by_name.get((ref.file, member), ())
                 if e.parent == parent
-                and e.kind in {"function", "value", "module", "alias"}
+                and e.kind
+                in {"function", "value", "module", "alias", "local_module", "local_alias"}
                 and previous <= e.scope_start
                 and e.scope_end <= event.visible_from
             ]
@@ -819,7 +821,13 @@ class SymbolTable:
             )
 
         for event in events:
-            if ref.qualifier and event.kind in {"module", "alias", "recursive_module"}:
+            if ref.qualifier and event.kind in {
+                "module",
+                "alias",
+                "local_module",
+                "local_alias",
+                "recursive_module",
+            }:
                 return local_module(ref.qualifier, ref.offset)[1]
             if (
                 not ref.qualifier

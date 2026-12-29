@@ -734,6 +734,63 @@ def test_ocaml_open_missing_value_falls_back_but_binding_blocks(tmp_path: Path) 
     ]
 
 
+def test_ocaml_alias_file_fallback_and_shadowing(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "body.ml": "let write x = x\n",
+            "io.ml": "let write x = x\nmodule Sub = struct let deep x = x end\n",
+            "main.ml": (
+                "module Body = Body\nlet body x = Body.write x\n"
+                "module IO = IO\nopen IO\nlet bare x = write x\n"
+                "let qualified x = Sub.deep x\n"
+                "module Missing = Other.Missing\nopen Missing\nlet absent x = deep x\n"
+                "module Body = struct let other x = x end\nlet blocked x = Body.write x\n"
+            ),
+        },
+    )
+    assert resolved == [
+        ("main.ml", 2, "Body", "write", ("body.ml", "write", 1)),
+        ("main.ml", 5, "", "write", ("io.ml", "write", 1)),
+        ("main.ml", 6, "Sub", "deep", ("io.ml", "Sub.deep", 2)),
+        ("main.ml", 9, "", "deep", None),
+        ("main.ml", 11, "Body", "write", None),
+    ]
+
+
+def test_ocaml_test_module_does_not_export_bindings(tmp_path: Path) -> None:
+    resolved = _ocaml_resolved(
+        tmp_path,
+        {
+            "files.ml": (
+                "let before x = x\nmodule Earlier = struct let save x = x end\n"
+                "module Aliased = struct let save x = x end\n"
+                'let%test_module "test" = (module struct\n'
+                "  let before x = x\n  let hidden x = x\n  let after x = x\n"
+                "  module Hidden = struct let run x = x end\n"
+                "  module Earlier = struct let other x = x end\n"
+                "  module Aliased = Other.Aliased\nend)\n"
+                "let%lwt after x = x\nmodule Public = struct let run x = x end\n"
+            ),
+            "main.ml": (
+                "let a x = Files.before x\nlet b x = Files.hidden x\n"
+                "let c x = Files.after x\nlet d x = Files.Hidden.run x\n"
+                "let e x = Files.Public.run x\nlet f x = Files.Earlier.save x\n"
+                "let g x = Files.Aliased.save x\n"
+            ),
+        },
+    )
+    assert resolved == [
+        ("main.ml", 1, "Files", "before", ("files.ml", "before", 1)),
+        ("main.ml", 2, "Files", "hidden", None),
+        ("main.ml", 3, "Files", "after", ("files.ml", "after", 12)),
+        ("main.ml", 4, "Files.Hidden", "run", None),
+        ("main.ml", 5, "Files.Public", "run", ("files.ml", "Public.run", 13)),
+        ("main.ml", 6, "Files.Earlier", "save", ("files.ml", "Earlier.save", 2)),
+        ("main.ml", 7, "Files.Aliased", "save", ("files.ml", "Aliased.save", 3)),
+    ]
+
+
 def test_ocaml_resolves_bindings_in_source_order(tmp_path: Path) -> None:
     parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
     files = {
