@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from glowfin.generation.citation_paths import encode_path
+
 if TYPE_CHECKING:
     from glowfin.ingestion.chunker import IndexChunk
 
@@ -61,8 +63,8 @@ number of shards changes while running."). It is only for parts of the question 
 for implementation details, set-up or callers the question didn't ask about. Never fill that \
 part in from other code or from memory.
 """
-# Bump when the prompt changes, so cached answers made with an older prompt are not reused.
-PROMPT_VERSION = 5
+# Version 6 also invalidates answers cached before token-limit detection.
+PROMPT_VERSION = 6
 
 
 @dataclass(frozen=True)
@@ -148,7 +150,9 @@ def format_excerpt(excerpt: ContextExcerpt, ref: str | None = None) -> str:
             f"### {ref}: {excerpt.file_path} lines {excerpt.start_line}-{excerpt.end_line}, {what}"
         )
     else:
-        header = f"### [{excerpt.file_path}:{excerpt.start_line}-{excerpt.end_line}] {what}"
+        header = (
+            f"### [{encode_path(excerpt.file_path)}:{excerpt.start_line}-{excerpt.end_line}] {what}"
+        )
     return f"{header}\n{numbered}"
 
 

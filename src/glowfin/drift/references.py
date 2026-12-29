@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Literal
 
 from glowfin.drift.docset import CURRENT_ROLES, DocRole, is_doc_path
 from glowfin.drift.mentions import Mention, mentions
+from glowfin.languages import CODE_SUFFIXES, any_suffix
 
 if TYPE_CHECKING:
     from glowfin.drift.docset import Tree
@@ -144,6 +145,8 @@ def check_references(
     for m in found:
         if m.kind == "path":
             options = _path_options(m, tree)
+            if not options:
+                continue
             if not _path_exists(options, tree):
                 absent.append(m)
                 path_candidates[m] = options
@@ -351,13 +354,16 @@ def _path_options(m: Mention, tree: Tree) -> list[str]:
     options = [path]
     if doc_dir:
         options.append(posixpath.normpath(posixpath.join(doc_dir, path)))
-        parts = doc_dir.split("/")
-        for i in range(len(parts), 0, -1):
-            base = "/".join(parts[:i])
-            if any(f"{base}/{marker}" in tree.files for marker in _PROJECT_MARKERS):
-                options.append(f"{base}/{path}")
-                break
-    return [o for o in dict.fromkeys(options) if not o.startswith("..")]
+        if not path.startswith(".."):
+            parts = doc_dir.split("/")
+            parts = doc_dir.split("/")
+            for i in range(len(parts), 0, -1):
+                base = "/".join(parts[:i])
+                if any(f"{base}/{marker}" in tree.files for marker in _PROJECT_MARKERS):
+                    options.append(f"{base}/{path}")
+                    break
+    normalized = [posixpath.normpath(o) for o in options]
+    return [o for o in dict.fromkeys(normalized) if o != ".." and not o.startswith("../")]
 
 
 _PROJECT_MARKERS = ("go.mod", "package.json", "pyproject.toml", "Cargo.toml", "setup.py", "pom.xml")
@@ -542,10 +548,9 @@ def _env_read(m: Mention, before: list[tuple[str, int, str]]) -> bool:
 # in the project's source), and today's code must show *nothing that could be one*, read
 # generously (any string literal, any declaration named after it, any read form at all).
 
-_CODE_FILE_RE = re.compile(
-    r"\.(py|pyi|go|js|jsx|mjs|cjs|ts|tsx|mts|cts|rs|c|h|cc|cpp|cxx|hpp|hh|hxx|java|rb|rake|"
-    r"php|cs|kt|kts|swift|sh|bash|zsh|scala|ex|exs|lua|pl|ps1|dart|m|ml|mli)$"
-)
+# SQL files don't define commands or read environment variables.
+_CODE_FILE_SUFFIXES = (CODE_SUFFIXES - {"sql"}) | {"scala", "ex", "exs", "pl", "ps1"}
+_CODE_FILE_RE = re.compile(rf"\.{any_suffix(_CODE_FILE_SUFFIXES)}$")
 _SHELL_FILE_RE = re.compile(r"\.(sh|bash|zsh)$")
 _COMMENT_RE = re.compile(
     r"^\s*(?:#(?!\s*(?:if|ifdef|ifndef|elif|define|undef)\b)|//|/\*|\*|--|;|\(\*+(?:\s|$))"

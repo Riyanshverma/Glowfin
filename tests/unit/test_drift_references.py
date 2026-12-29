@@ -13,6 +13,7 @@ from glowfin.drift.history import History
 from glowfin.drift.references import check_references
 from glowfin.drift.runner import Workspace
 from glowfin.drift.statements import read_statements
+from glowfin.languages import EXTENSION_LANGUAGES
 
 PYPROJECT = '[project]\nname = "tool"\n\n[project.scripts]\ntool = "pkg.cli:main"\n'
 
@@ -146,6 +147,24 @@ def test_ocaml_code_after_a_closed_comment_is_read(path: str) -> None:
 def test_renamed_file_suggests_the_new_path(workspace: Workspace) -> None:
     assert _stale(workspace, "Run `scripts/run.sh`.") == [
         ("path", "scripts/run.sh", "scripts/start.sh", "high")
+    ]
+
+
+def test_a_renamed_file_is_stale_whatever_its_language(tmp_path: Path) -> None:
+    """Capital letters matter: `src/loader.kts` also passes for a folder, `src/Loader.kts` doesn't."""
+    (tmp_path / "src").mkdir()
+    for extension in EXTENSION_LANGUAGES:
+        text = f"one {extension}\ntwo {extension}\nthree {extension}\n"
+        (tmp_path / "src" / f"Loader{extension}").write_text(text)
+    _git(tmp_path, "init", "-q", ".")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "First version")
+    for extension in EXTENSION_LANGUAGES:
+        _git(tmp_path, "mv", f"src/Loader{extension}", f"src/Reader{extension}")
+    _git(tmp_path, "commit", "-qm", "Rename the loaders")
+    page = "\n\n".join(f"The loader is in `src/Loader{e}`." for e in EXTENSION_LANGUAGES)
+    assert _stale(Workspace.open(tmp_path), page) == [
+        ("path", f"src/Loader{e}", f"src/Reader{e}", "high") for e in EXTENSION_LANGUAGES
     ]
 
 
@@ -418,3 +437,40 @@ def test_a_constant_holding_another_name_reads_that_name(env_names: Workspace) -
         ("env", "JOBS_TOKEN", "JOBS_API_TOKEN", "medium")
     ]
     assert _stale(env_names, "Set `JOBS_SECRET` to sign cookies.") == []
+
+
+def test_path_outside_the_project_are_skipped(workspace: Workspace) -> None:
+    def check(doc_file: str, line: str) -> list[str]:
+        statements = read_statements(doc_file, line + "\n")
+        found = check_references(statements, workspace.project, workspace.history, workspace.tree)
+        return [r.name for r in found]
+
+    assert check("README.md", "They are read from `../shared/config.py` at startup.") == []
+    assert check("README.md", "Look in `../` first.") == []
+    assert check("docs/guide.md", "It reads `../../shared/config.py` first.") == []
+    assert check("docs/guide.md", "Run `../scripts/start.sh`.") == []
+
+
+def test_nested_doc_external_path_is_skipped(workspace) -> None:
+    text = "Edit `shared/../../x/config.py` first.\n\n```bash\n./configure\n```\n"
+    statements = read_statements("README.md", text)
+    assert check_references(statements, workspace.project, workspace.history, workspace.tree) == []
+
+
+def test_relative_parent_path_skips_subproject_root_option() -> None:
+    from glowfin.drift.docset import Tree
+    from glowfin.drift.mentions import Mention
+    from glowfin.drift.references import _path_options
+    from glowfin.drift.statements import Statement
+
+    tree = Tree.of(
+        [
+            "web/package.json",
+            "web/docs/a.md",
+            "web/shared/config.py",
+            "shared/config.py",
+        ]
+    )
+    stmt = Statement("web/docs/a.md", 1, "See `../shared/config.py`.")
+    mention = Mention(stmt, "path", "../shared/config.py", "../shared/config.py")
+    assert _path_options(mention, tree) == ["web/shared/config.py"]

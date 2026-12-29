@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from glowfin.config import IndexConfig
 from glowfin.mcp import tools as mcp_tools
 from glowfin.mcp.protocol import Progress, ToolError, invalid_arguments
 from glowfin.mcp.tools import Engine, Tools, build, changed_since_indexed
@@ -46,6 +47,7 @@ class FakeState:
         self.metadata = metadata
         self.symbols = symbols
         self.data_dir = Path("/nonexistent")
+        self.config = SimpleNamespace(index=IndexConfig())
 
     def symbol_table(self, repo_id: str) -> SymbolTable | None:
         return self.symbols
@@ -241,6 +243,17 @@ async def test_ignored_files_are_refused(tmp_path: Path, tool: str) -> None:
             args = {"path": hidden, "question": "What is the key?"}
             await getattr(Tools(engine), tool)(args, no_progress())
         assert "value" not in str(error.value)
+
+
+async def test_a_custom_ignore_file_is_used(tmp_path: Path) -> None:
+    record = repo(tmp_path, "proj")
+    root = Path(record.source)
+    (root / "custom.ignore").write_text("private.md\n")
+    (root / "private.md").write_text("KEY=value\n")
+    state = FakeState(FakeMetadata([record]))
+    state.config.index.ignore_file = "custom.ignore"
+    with pytest.raises(ToolError, match="is ignored"):
+        await Tools(engine_for(state, root)).read_code({"path": "private.md"}, no_progress())
 
 
 async def test_files_git_shows_are_read_even_when_not_indexed(tmp_path: Path) -> None:
@@ -586,3 +599,19 @@ def test_every_tool_has_a_consistent_schema(tmp_path: Path) -> None:
     outside = {t.name for t in tools if t.open_world}  # an LLM or GitHub
     assert outside == {"ask", "check_statement", "locate_issue", "drift_report", "index_repository"}
     assert [t.name for t in tools if not t.read_only] == ["index_repository"]
+
+
+async def test_ask_displays_marked_paths_in_text_and_data(
+    code_repo: tuple[Engine, RepoRecord], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import glowfin.api.engine
+
+    engine, _ = code_repo
+    monkeypatch.setattr(
+        glowfin.api.engine,
+        "answer_events",
+        fake_answer(("token", {"text": "See [docs/a%20b::1]."})),
+    )
+    result = await Tools(engine).ask({"question": "How?"}, no_progress())
+    assert result.text.startswith("See [docs/a b:1].")
+    assert result.data is not None and result.data["answer"] == "See [docs/a b:1]."

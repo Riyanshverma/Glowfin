@@ -30,12 +30,15 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from glowfin.generation.citation_paths import mark_known_paths
 from glowfin.generation.citations import repair_uncited, resolve_sentence
 from glowfin.generation.identifiers import identifiers
 from glowfin.generation.prompt import NOT_FOUND_MARKER
 from glowfin.generation.validator import (
     CITATION_RE,
     GAP_PREFIX,
+    SENTENCE_ENDS,
+    AnswerSentence,
     is_gap,
     normalize_citations,
     parse_citations,
@@ -115,6 +118,7 @@ class SentenceStream:
     gaps: list[str] = field(default_factory=list)  # "Not shown" notes, released at the end
     dropped: list[DroppedSentence] = field(default_factory=list)
     stats: StreamStats = field(default_factory=StreamStats)
+    cut: bool = False  # an unfinished last sentence was left out
     _done: int = 0  # sentences of `text` already decided
 
     def feed(self, token: str) -> list[str]:
@@ -122,7 +126,7 @@ class SentenceStream:
         self.text += token
         if self.is_not_found:
             return []
-        sentences = split_answer(self._clean(self.text))
+        sentences = self._sentences()
         # The last sentence may still be growing. An unfinished citation can also
         # attach to the preceding sentence, but earlier sentences are ready.
         ready = len(sentences) - 1
@@ -130,11 +134,17 @@ class SentenceStream:
             ready -= 1
         return self._decide([s.raw for s in sentences[self._done : max(ready, 0)]])
 
-    def finish(self) -> list[str]:
+    def finish(self, *, truncated: bool = False) -> list[str]:
         """The stream ended: decide the remaining sentences and return those that passed."""
         if self.is_not_found:
             return []
-        sentences = split_answer(self._clean(self.text))
+        sentences = self._sentences()
+        # A token limit can interrupt even a sentence that already contains a citation.
+        if truncated and sentences:
+            last = sentences[-1].text.rstrip().rstrip(")］]）」』”’»\"'*")
+            if not last.endswith(tuple(SENTENCE_ENDS)):
+                sentences.pop()
+                self.cut = True
         released = self._decide([s.raw for s in sentences[self._done :]])
         if self.kept:  # notes only accompany an answer; alone they mean "not found"
             notes = [g for g in self.gaps if self._about_the_question(g)]
@@ -198,6 +208,10 @@ class SentenceStream:
         to compare: no question given, or one in a script the keyword tokens don't cover)."""
         asked = _topic_words(self.question)
         return not asked or bool(asked & _topic_words(note[len(GAP_PREFIX) :]))
+
+    def _sentences(self) -> list[AnswerSentence]:
+        text = mark_known_paths(self.text, (e.file_path for e in self.excerpts))
+        return split_answer(self._clean(text))
 
     @staticmethod
     def _clean(text: str) -> str:

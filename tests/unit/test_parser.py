@@ -464,7 +464,7 @@ local trace = function() end
         "M.Inner.new": ("function", 6, 6),
         "M.reset": ("method", 7, 12),
         "M.setup": ("function", 13, 17),  # a function bound to a name
-        "M.setup.M.inner": ("function", 15, 15),  # the body around it is not one
+        "M.inner": ("function", 15, 15),  # the body around it is not one
         "trace": ("function", 18, 18),
     }
     signatures = {name: d.signature for name, d in _defs(parsed).items()}
@@ -481,6 +481,21 @@ local trace = function() end
     }
 
 
+def test_lua_table_functions_in_a_function_use_their_own_table(parser: TreeSitterParser) -> None:
+    source = """\
+local M = {}
+M.setup = function(opts)
+  M.inner = function() end
+end
+function M.outer()
+  function M.other() end
+end
+"""
+    parsed = parser.parse_file("b.lua", source, "lua")
+    names = {d.qualified_name for d in parsed.walk()}
+    assert names == {"M.setup", "M.inner", "M.outer", "M.other"}
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -493,6 +508,65 @@ def test_lua_function_values_that_name_nothing_are_left_out(
     parser: TreeSitterParser, source: str
 ) -> None:
     assert parser.parse_file("a.lua", source, "lua").definitions == []
+
+
+def test_solidity_definitions_and_calls(parser: TreeSitterParser) -> None:
+    source = """\
+/// Holds tokens.
+contract Vault is Base(1) {
+    IERC20 token;
+    event Sent(address to);
+    error Empty();
+    struct Item { uint256 id; }
+    modifier only() { _check(); _; }
+    constructor() Owned(msg.sender) {}
+    function pay(Pool pool, address a) external only returns (uint256) {
+        if (a == address(0)) revert Empty();
+        token.transfer(a, 1);
+        pool.lock{value: 1}(a);
+        (Item memory item, Pool other) = find();
+        other.lock(a);
+        IERC20(a).approve(a, 1);
+        SafeMath.add(1, 2);
+        new Pool(a);
+        emit Sent(a);
+    }
+    receive() external payable {}
+}
+interface IERC20 { function transfer(address to, uint256 n) external; }
+library SafeMath {}
+function free() {}
+"""
+    parsed = parser.parse_file("Vault.sol", source, "solidity")
+    assert [(d.qualified_name, d.kind, d.start_line) for d in parsed.walk()] == [
+        ("Vault", "class", 1),
+        ("Vault.Sent", "type", 4),
+        ("Vault.Empty", "type", 5),
+        ("Vault.Item", "struct", 6),
+        ("Vault.only", "method", 7),
+        ("Vault.constructor", "constructor", 8),
+        ("Vault.pay", "method", 9),
+        ("Vault.receive", "method", 20),
+        ("IERC20", "interface", 22),
+        ("IERC20.transfer", "method", 22),
+        ("SafeMath", "class", 23),
+        ("free", "function", 24),
+    ]
+    assert [(r.qualifier, r.name) for r in parsed.references] == [
+        ("", "_check"),
+        ("", "Owned"),
+        ("", "only"),
+        ("", "Empty"),
+        ("IERC20", "transfer"),  # a variable is recorded as its type
+        ("Pool", "lock"),
+        ("", "find"),
+        ("Pool", "lock"),
+        ("IERC20", "approve"),
+        ("", "IERC20"),
+        ("SafeMath", "add"),
+        ("", "Pool"),
+        ("", "Sent"),
+    ]
 
 
 def test_dart_object_creation_and_cascades(parser: TreeSitterParser) -> None:
