@@ -7,7 +7,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from glowfin.explore.diagrams import find_definition
+import pytest
+
+from glowfin.explore.diagrams import AmbiguousTargetError, find_definition
 from glowfin.ingestion.chunker import SemanticChunker
 from glowfin.ingestion.documents import parse_document
 from glowfin.ingestion.parser import TreeSitterParser
@@ -292,6 +294,20 @@ def test_ocaml_legacy_store_migrates_and_replaces_metadata(tmp_path: Path) -> No
     assert not store.load().refs
 
 
+def test_current_store_opens_while_writer_holds_reserved_lock(tmp_path: Path, monkeypatch) -> None:
+    store = SymbolStore("reader", tmp_path)
+    connect = sqlite3.connect
+    with connect(store.db_path) as writer:
+        writer.execute("INSERT INTO refs VALUES ('a.ml', NULL, 'run', '', 2, 7)")
+    with connect(store.db_path) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE refs SET offset = 9")
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, timeout=0.01, **kw))
+            refs = SymbolStore("reader", tmp_path).load().refs
+        assert [(ref.file, ref.name, ref.offset) for ref in refs] == [("a.ml", "run", 7)]
+
+
 def test_concurrent_legacy_store_migration(tmp_path: Path, monkeypatch) -> None:
     store = SymbolStore("race", tmp_path)
     connect = sqlite3.connect
@@ -302,30 +318,20 @@ def test_concurrent_legacy_store_migration(tmp_path: Path, monkeypatch) -> None:
         )
         conn.execute("INSERT INTO refs VALUES ('a.ml', NULL, 'run', '', 2)")
 
-    first_checked, second_entered, first_committed = (threading.Event() for _ in range(3))
-    first_thread = [0]
+    initial_checks = threading.Barrier(2)
+    checks: dict[int, list[bool]] = {}
 
     class CoordinatedConnection(sqlite3.Connection):
         def execute(self, sql, *args, **kwargs):
-            if sql == "BEGIN IMMEDIATE" and first_checked.is_set():
-                second_entered.set()
             result = super().execute(sql, *args, **kwargs)
             if sql == "PRAGMA table_info(refs)":
                 rows = result.fetchall()
-                if not first_checked.is_set():
-                    first_thread[0] = threading.get_ident()
-                    first_checked.set()
-                    assert second_entered.wait(5)
-                elif threading.get_ident() != first_thread[0]:
-                    second_entered.set()
-                    assert first_committed.wait(5)
+                thread_checks = checks.setdefault(threading.get_ident(), [])
+                thread_checks.append(any(row[1] == "offset" for row in rows))
+                if len(thread_checks) == 1:
+                    initial_checks.wait(timeout=5)
                 return rows
             return result
-
-        def commit(self):
-            super().commit()
-            if threading.get_ident() == first_thread[0]:
-                first_committed.set()
 
     with monkeypatch.context() as patch:
         patch.setattr(
@@ -333,11 +339,11 @@ def test_concurrent_legacy_store_migration(tmp_path: Path, monkeypatch) -> None:
         )
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(SymbolStore, "race", tmp_path)
-            assert first_checked.wait(5)
             second = pool.submit(SymbolStore, "race", tmp_path)
             first.result(timeout=10)
             second.result(timeout=10)
 
+    assert sorted(checks.values()) == [[False, False], [False, True]]
     with connect(store.db_path) as conn:
         assert conn.execute("SELECT * FROM refs").fetchall() == [("a.ml", None, "run", "", 2, -1)]
     assert len(SymbolStore("race", tmp_path).load().refs) == 1
@@ -1221,6 +1227,38 @@ def test_ocaml_qualified_lookup_and_diagram_use_file_modules(tmp_path: Path) -> 
     ) == ("lib/files.ml", 2)
     assert [(d.file, d.start) for d in table.lookup("Lib.Files.Sub.save")] == [("lib/files.ml", 3)]
     assert table.lookup("Unknown.save") == []
+
+
+def test_ocaml_prefixed_qualified_lookup_and_ambiguity(tmp_path: Path) -> None:
+    parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
+    source = (
+        "module Identifier = struct module Mk = struct\n"
+        "let library_parameter x = x\n"
+        "let library_parameter x = x + 1\n"
+        "let local x = let module Hidden = struct let secret y = y end in Hidden.secret x\n"
+        "end end\n"
+    )
+    parsed = parser.parse_file("src/model/paths.ml", source, "ocaml")
+    store = SymbolStore("full-lookup", tmp_path)
+    store.replace_files([file_symbols(parsed, chunker.chunk_file(parsed))])
+    table = store.load()
+    name = "Odoc_model.Paths.Identifier.Mk.library_parameter"
+    assert [(d.file, d.start) for d in table.lookup(name)] == [("src/model/paths.ml", 3)]
+    assert find_definition(table, name).start == 3
+    assert table.lookup("ODOCMODEL.paths.identifier.mk.libraryParameter") == table.lookup(name)
+    assert table.lookup("Unknown.library_parameter") == []
+    assert table.lookup("Odoc_model.Mk.library_parameter") == []
+    assert table.lookup("Odoc_model.Paths.Identifier.Mk.Hidden.secret") == []
+
+    other = parser.parse_file("other/paths.ml", source, "ocaml")
+    store.replace_files([file_symbols(other, chunker.chunk_file(other))])
+    table = store.load()
+    assert len(table.lookup(name)) == 2
+    with pytest.raises(AmbiguousTargetError):
+        find_definition(table, name)
+    assert [d.file for d in table.lookup("Model.Paths.Identifier.Mk.library_parameter")] == [
+        "src/model/paths.ml"
+    ]
 
 
 def test_qualified_lookup_keeps_interface_and_other_language_fallbacks() -> None:

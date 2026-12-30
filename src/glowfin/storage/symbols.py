@@ -208,9 +208,10 @@ class SymbolStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
-            conn.execute("BEGIN IMMEDIATE")
             if "offset" not in {row[1] for row in conn.execute("PRAGMA table_info(refs)")}:
-                conn.execute("ALTER TABLE refs ADD COLUMN offset INTEGER NOT NULL DEFAULT -1")
+                conn.execute("BEGIN IMMEDIATE")
+                if "offset" not in {row[1] for row in conn.execute("PRAGMA table_info(refs)")}:
+                    conn.execute("ALTER TABLE refs ADD COLUMN offset INTEGER NOT NULL DEFAULT -1")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -453,20 +454,23 @@ class SymbolTable:
             other = [d for d in found if _language_family(d.file) != "ocaml"]
             scoped = [d for d in other if normalise(d.parent.rsplit(".", 1)[-1]) == wanted]
             parts = [normalise(p) for p in container.split(".")]
-            ocaml = []
+            ocaml: list[DefRow] = []
+            suffix: list[DefRow] = []
             for d in found:
                 if _language_family(d.file) != "ocaml":
                     continue
                 folder, *modules = _ocaml_path(d.file, d.parent)
                 path = [normalise(p) for p in folder.split("/") if p] + modules
-                if len(parts) > len(path) or path[-len(parts) :] != parts:
+                exact = len(parts) <= len(path) and path[-len(parts) :] == parts
+                prefixed = len(parts) > len(modules) and parts[-len(modules) :] == modules
+                if not exact and not prefixed:
                     continue
                 if d.file in self._ocaml_bindings and d.kind == "function":
                     event = self._ocaml_final.get((d.file, d.parent, d.name))
                     if event is None or self._ocaml_binding_definition(d.file, event) != d:
                         continue
-                ocaml.append(d)
-            return [*scoped, *ocaml] or other
+                (ocaml if exact else suffix).append(d)
+            return [*scoped, *(ocaml or suffix)] or other
         return found
 
     def defs_in(self, file: str) -> list[DefRow]:
